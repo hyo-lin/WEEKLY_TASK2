@@ -132,22 +132,23 @@ class ReadCacheTest extends ConcurrencyTestSupport {
         commentService.getComments(postId, null, 10);
         assertThat(redis.hasKey(userKey(author))).isTrue();
 
-        userService.updateUser(author, userReq("newnick", "https://x/new-profile.png"));
+        String nick = "n" + (System.nanoTime() % 1_000_000_000L);   // 공용 DB 에서 닉네임(unique)이 겹치지 않게
+        userService.updateUser(author, userReq(nick, "https://x/new-profile.png"));
 
         assertThat(redis.hasKey(userKey(author))).isFalse();
         PostResponse detail = postService.getPost(viewer, postId);
-        assertThat(detail.getNickname()).isEqualTo("newnick");
+        assertThat(detail.getNickname()).isEqualTo(nick);
         assertThat(detail.getProfileImage()).isEqualTo("https://x/new-profile.png");
         PostResponse inList = postService.getPosts(viewer, postId + 1, 5).getPosts().stream()
                 .filter(p -> p.getPostId().equals(postId)).findFirst().orElseThrow();
-        assertThat(inList.getNickname()).isEqualTo("newnick");
+        assertThat(inList.getNickname()).isEqualTo(nick);
         assertThat(inList.getProfileImage()).isEqualTo("https://x/new-profile.png");
         CommentResponse comment = commentService.getComments(postId, null, 10).getComments().get(0);
-        assertThat(comment.getNickname()).isEqualTo("newnick");
+        assertThat(comment.getNickname()).isEqualTo(nick);
         assertThat(comment.getProfileImage()).isEqualTo("https://x/new-profile.png");
 
         // 이미지를 다시 바꿔도 반영된다 (이전 이미지는 소프트 삭제)
-        userService.updateUser(author, userReq("newnick", "https://x/second.png"));
+        userService.updateUser(author, userReq(nick, "https://x/second.png"));
         assertThat(postService.getPost(viewer, postId).getProfileImage()).isEqualTo("https://x/second.png");
 
         // 탈퇴하면 요약 캐시가 지워진다 (S3 삭제 호출을 피하려고 이미지는 DB 에서 먼저 소프트 삭제해 둔다 — 캐시는 건드리지 않는 경로)
