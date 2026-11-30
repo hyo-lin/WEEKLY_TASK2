@@ -14,7 +14,7 @@
 | TTL | 10분 + 0~60초 무작위 지터, **캐시 키에만** 적용. 조회수 버퍼 `view:buffer` 는 TTL 이 없고 코드도 그대로 |
 | 상세 조회 | 본문 캐시 + 작성자 요약 캐시 + 카운터(`post.view_count` 와 `post_stats` 를 한 쿼리) + `is_liked` exists + 조회수 버퍼 HGET |
 | 목록·댓글 | 어떤 글·댓글이 들어갈지는 지금처럼 DB 쿼리가 정한다. 작성자 닉네임·프로필 이미지는 `user:{id}:summary` 를 **MGET 한 번**으로 읽고, 없는 것만 DB(`user` IN + `profile_image` IN)에서 채워 **파이프라인 한 번**으로 캐시에 쓴다. 이 경로의 목록 쿼리는 `user` 를 fetch 하지 않는다 |
-| 무효화 | 게시글 수정·삭제 → `post:{id}:body` / 닉네임 변경, 프로필 이미지 변경·삭제, 탈퇴 → `user:{id}:summary`. 모두 **트랜잭션 커밋 이후**(`TransactionSynchronization.afterCommit`)에 삭제하고, 롤백이면 삭제하지 않는다. 같은 키를 `app.cache.second-delete-delay`(기본 1초) 뒤에 **한 번 더 삭제**한다 (8절) |
+| 무효화 | 게시글 수정·삭제·이미지 변경 → `post:{id}:ver` 를 INCR 하고 `post:{id}:body` 를 DEL (Lua 한 스크립트, 원자적) / 닉네임 변경, 프로필 이미지 변경·삭제, 탈퇴 → `user:{id}:summary` DEL. 모두 **트랜잭션 커밋 이후**(`TransactionSynchronization.afterCommit`)에 실행하고, 롤백이면 실행하지 않는다. 본문은 채울 때 버전 CAS 로 채움 경쟁을 막는다 (9절) |
 | 장애 처리 | 캐시 읽기·쓰기·삭제 실패는 로그만 남기고 DB 경로로 계속한다 (읽기 실패 = miss). 캐시 전용 Redis 연결은 명령·연결 타임아웃 300ms, 끊긴 동안 명령은 큐에 쌓지 않고 즉시 실패시킨다 |
 | 직렬화 | 캐시 전용 `RedisTemplate<String, T>` (키 String, 값 JSON). Spring Boot 4 / Spring Data Redis 4 / Jackson 3 의 `JacksonJsonRedisSerializer`. Jackson 3 는 `LocalDateTime` 을 기본 지원하며 ISO-8601 문자열로 쓰고, 알 수 없는 필드는 무시한다. 기존 `StringRedisTemplate`·조회수 버퍼 로직은 변경 없음 |
 | on/off | `app.cache.enabled` (환경변수 `APP_CACHE_ENABLED`, 기본 true). 끄면 캐시를 읽지도 쓰지도 지우지도 않고 #51 의 기존 경로를 그대로 탄다 |
@@ -212,7 +212,9 @@ MySQL general_log 로 상세 조회 1건이 서버에 보낸 문장을 그대로
 - **캐시만으로 p95 가 크게 개선되기를 기대하면 안 된다.** 풀이 포화되는 부하에서는 커넥션 대기열이 지배한다. 풀 크기·쿼리 수·트랜잭션 감싸기 문장을 같이 줄여야 한다.
 - 6절의 **트랜잭션 감싸기 문장 제거**는 캐시와 별개로 모든 읽기에 적용되고 DB 지연이 클수록 이득이 커서, 우선순위를 캐시와 같거나 더 높게 검토할 가치가 있다 (이 문서에서는 측정하지 않았다).
 
-## 8. 캐시 채움 경쟁과 지연 이중 삭제
+## 8. 캐시 채움 경쟁과 1차 대응(지연 이중 삭제)
+
+> **이 절의 지연 이중 삭제는 9절의 Redis 버전 키 + Lua CAS 로 대체되어 코드에서 제거했다.** 문제 설명과 1차 대응의 한계를 기록으로 남긴다. 아래 "재현 테스트 결과"의 훅 기반 테스트(`CacheFillHook`)도 함께 삭제했고, 같은 시나리오를 훅 없이 재현하는 테스트로 교체했다(9절).
 
 ### 발생 순서
 
@@ -278,16 +280,93 @@ MySQL general_log 로 상세 조회 1건이 서버에 보낸 문장을 그대로
 - 작성자 외에도 글을 바꿀 수 있는 기능(관리자 수정, 고정/숨김 등)이 추가될 때
 - DB 지연이 커져 채우기 소요 시간이 지연(1초)에 가까워질 때
 
-## 9. 남은 한계와 후속 후보
+## 9. 채움 경쟁 최종 대응: Redis 버전 키 + Lua CAS
+
+### 9-1. 문제 → 1차 대응 → 최종
+
+| 단계 | 내용 | 한계 |
+|---|---|---|
+| 문제 | 독자가 miss 로 DB 에서 옛 본문을 읽는 중에 작성자가 수정을 커밋하고 캐시 DEL 까지 끝내면, 독자가 그 뒤에 옛 본문을 캐시에 저장한다 (8절 순서표). 이후 TTL(최대 약 11분) 동안 옛 값 | |
+| 1차: 지연 이중 삭제 | 커밋 후 DEL, 1초 뒤 한 번 더 DEL | 창을 줄일 뿐 막지 못한다. 채우기가 지연보다 길면 옛 값이 남고, 예약 중 재시작이면 2차 DEL 이 사라진다. (CodeRabbit 지적) |
+| **최종: 버전 키 + CAS** | 본문이 바뀔 때 버전을 올리고, 독자는 **DB 를 읽기 전에 읽어 둔 버전이 저장 시점에도 같을 때만** 저장한다 | 아래 9-5 |
+
+### 9-2. 설계
+
+| 항목 | 내용 |
+|---|---|
+| 버전 키 | `post:{id}:ver` (정수). **TTL 없음** → `volatile-lru` 축출 대상이 아니다. 수정된 적이 없는 글에는 만들어지지 않는다(없으면 "0") |
+| 작성자(변경 경로) | 커밋 후 `bump_version.lua`: `INCR post:{id}:ver` + `DEL post:{id}:body` 를 **한 스크립트로 원자 실행** |
+| 독자(miss) | ① DB 를 읽기 전에 버전·본문을 한 번에(MGET) 읽는다 → ② miss 면 DB 에서 본문 조회 → ③ `cas_set.lua`: 현재 버전(없으면 "0")이 ① 과 같을 때만 `SET post:{id}:body EX <ttl+jitter>`, 다르면 저장하지 않고 0 |
+| 스크립트 | `resources/redis/cas_set.lua`, `bump_version.lua` → `DefaultRedisScript` 빈. `RedisTemplate.execute` 가 **EVALSHA** 로 실행하고 NOSCRIPT 이면 EVAL 로 한 번 올린다 (실측: 호출 시 `evalsha` 1회) |
+| 재사용 | `RedisCache.getWithVersion / putIfVersion / invalidate` 는 버전 키와 값 키를 인자로 받는다. 다른 캐시(예: 작성자 요약)에도 같은 방식으로 적용할 수 있다 |
+| Redis 장애 | 버전·본문 읽기 실패(① 빈 결과) → 캐시를 건너뛰고 DB 결과만 응답(저장 안 함). CAS(Lua)·무효화 실패 → 로그만 남기고 DB 결과를 그대로 반환, 값은 TTL 에 만료. `app.cache.enabled=false` 면 읽기·쓰기·버전 키 모두 건드리지 않는다 |
+
+**① 이 ② 보다 먼저여야 하는 이유**
+
+- 반대 순서(DB 를 읽고 나서 버전을 읽음)면, DB 를 읽은 뒤 작성자가 수정을 커밋하고 버전을 올린 다음에 버전을 읽게 되어 **"옛 본문 + 새 버전"** 이 짝지어져 CAS 를 통과한다. 버전을 먼저 읽으면 그 옛 본문에는 반드시 옛 버전이 붙어 거부된다.
+- 상세 조회는 읽기 트랜잭션이고 MySQL 기본 격리 수준(REPEATABLE READ)은 트랜잭션의 **첫 SELECT 시점에 스냅샷**을 잡는다. 그래서 ① 은 "본문을 읽기 직전"이 아니라 **트랜잭션의 첫 DB 문장(요청자 조회)보다도 먼저** 한다. 버전 읽기를 그 뒤에 두면, 스냅샷은 옛 시점인데 버전은 이미 새 값인 조합이 생긴다.
+- 버전과 본문 캐시를 하나의 MGET 으로 읽어 hit 경로의 Redis 왕복은 늘지 않는다.
+
+### 9-3. 본문(PostBody)을 바꾸는 경로 전수
+
+`PostBody = {postId, title, content, userId, createdAt, imageUrls}`. `postId`·`userId`·`createdAt` 은 불변이다. 코드 전체를 `grep` 으로 확인한 변경 경로:
+
+| 필드 | 변경 경로 | 무효화 |
+|---|---|---|
+| title, content | `PostService.updatePost` (`post.update`) | `evictPostBody` (커밋 후) |
+| imageUrls | `PostService.updatePost` → `PostImageService.replaceImage` (이미지 추가·교체) | `PostService` + `PostImageService.replaceImage` 에서 `evictPostBody` |
+| imageUrls, 삭제 여부 | `PostService.deletePost` → `PostImageService.softDeleteImages` + `post.delete()` | `PostService` + `PostImageService.softDeleteImages` 에서 `evictPostBody` (삭제 여부는 캐시와 무관하게 카운터 쿼리가 확인) |
+| imageUrls | `PostService.createPost` → `PostImageService.assignPost` | **불필요** — 글이 커밋되기 전에는 아무도 읽을 수 없어 캐시가 없다 (버전 키도 만들지 않는다) |
+
+`PostImageService` 의 세 메서드는 `PostService` 에서만 호출된다(다른 호출처 없음). 이미지 쪽에도 무효화를 둔 것은 미래의 다른 호출 경로를 위한 방어이며, 한 요청에서 버전이 두 번 오를 수 있으나 무해하다. 이미지만 따로 바꾸는 API 는 현재 없다.
+
+### 9-4. DB 버전 비교 방식과의 비교 — 이 방식을 고른 이유
+
+| | 버전 키 + Lua CAS (선택) | DB 버전 컬럼 비교 |
+|---|---|---|
+| DB 스키마 | **변경 없음** | 컬럼 추가 + Flyway 마이그레이션 필요 |
+| DB 조회에 기대는가 | **아니오.** 정확성이 Redis 한 곳(버전 키 + 원자 스크립트)에서 닫힌다 | 예. hit 마다 DB 의 현재 버전을 읽어 비교해야 함 (상세는 카운터 쿼리에 얹을 수 있으나 DB 와 캐시를 항상 같이 확인) |
+| 다른 캐시로 확장 | 키만 바꾸면 된다 (`putIfVersion`/`invalidate` 가 키를 인자로 받음) | 캐시 대상마다 버전 컬럼이 필요 |
+| hit 경로 비용 | MGET 한 번(기존 GET 과 같은 왕복) | DB 쿼리에 버전 컬럼 추가 |
+| 실패 시 | Redis 가 죽으면 캐시를 건너뜀(DB 폴백) | DB 가 진실이라 캐시 장애와 무관 |
+
+### 9-5. 한계
+
+- **INCR(무효화) 자체가 실패하면**(수정 커밋 직후 Redis 장애 등) 버전이 올라가지 않아 옛 본문이 **TTL(최대 약 11분)까지** 남을 수 있다. 이 경우 마지막 안전장치는 TTL 이다.
+- 커밋과 무효화(afterCommit) 사이의 짧은 틈에는 hit 가 옛 본문을 줄 수 있다 (무효화 전 hit 는 원래 불가피).
+- **버전 키는 TTL 이 없어** 수정된 글의 개수만큼 쌓인다 (키 하나 수십~백 바이트 수준). 수정된 글이 수백만 건이 되면 메모리를 점유하고 `volatile-lru` 로도 지워지지 않는다. 그때는 버전 키에 "본문 TTL 보다 충분히 긴" TTL(예: 24시간)을 주는 것을 검토한다. 독자의 ①~③ 이 TTL 보다 길게 걸리지 않는 한 안전하다.
+- Redis 가 재시작하며 데이터를 잃으면 버전이 "0" 으로 돌아간다. 이때 ① 에서 옛 버전을 읽은 독자의 저장은 거부되고(현재 "0" ≠ 읽은 값), 값도 비어 있어 이후 정상적으로 다시 채워진다. 버전이 다시 같은 값으로 돌아오는 경우(ABA)는 그 값이 이미 지난 독자만 문제인데, 독자의 ①~③ 은 밀리초 단위다.
+- Redis Cluster 로 옮기면 두 키가 같은 슬롯이어야 Lua 가 동작한다. 지금은 단일 인스턴스이고, 필요하면 키를 `post:{id}:ver`/`post:{id}:body` 처럼 해시 태그로 바꿔야 한다.
+- **작성자 요약은 이번 범위가 아니다.** 같은 경쟁이 이론상 남아 있고 TTL 이 안전장치다 (위 10절).
+
+### 9-6. 테스트 결과
+
+운영 코드에는 테스트 훅이 없다 (`CacheFillHook`/`NoopCacheFillHook` 삭제). 경쟁은 **RedisCache 빈을 Mockito spy 로 감싸 CAS 저장 호출(`putIfVersion`)만 래치로 멈추는 방식**으로 재현한다. 독자는 실제 서비스 경로(① → ②)를 그대로 지나 ③ 직전에서 멈추고, 그 사이 실제 수정 트랜잭션이 커밋·무효화된다.
+
+| 테스트 | 확인 내용 | 결과 |
+|---|---|---|
+| `PostBodyCasTest` (5) | 버전 키가 없으면 "0" 으로 동작 / 읽은 뒤 INCR 되면 저장 거부 / 새 버전이면 저장 / INCR+DEL 원자 동작·버전 키 TTL 없음 / 읽을 수 없는 값은 miss 로 덮어씀 / Lua 로 저장한 JSON(`LocalDateTime` 포함)이 그대로 읽힘 | 통과 |
+| `CacheFillCasRaceTest` (2) | CodeRabbit 시나리오: 독자가 ①② 후 멈춤 → 수정 커밋(INCR+DEL) → 독자 ③ **거부**(`cas_rejected` +1, 본문 키 없음) → 다음 조회가 **새 본문**을 반환하고 새 본문이 캐시됨. 수정이 없으면 정상 채움·유지 | 통과 |
+| `ReadCacheImagePathsTest` (3) | 이미지 추가 / 제목만 수정(이미지 유지) / 교체 / 게시글 삭제 / 생성 시 이미지 — 캐시가 채워진 상태에서 변경 후 상세가 바뀐 값을 반환 | 통과 |
+| `CacheFillConcurrencyTest` (1) | 수정 1건 + 상세 조회 16 스레드 동시(+캐시를 계속 지우는 스레드로 miss 유도), 60회 반복 후 최종 캐시 값이 새 본문 | 통과 |
+| 기존 `ReadCacheTest`, `ReadCacheRedisDownTest`, `ReadCacheDisabledTest`, `ListReadEquivalence*Test` | 버전 키 검사 추가, 캐시 off 시 버전 키·본문 키 없음 | 통과 |
+
+전체 63건 통과, 실패 0 (skip 8건은 기존 `@Disabled`).
+
+**CAS 를 무력화했을 때(Lua 의 버전 비교를 제거) 테스트가 실제로 실패하는지 확인했다:** `CacheFillCasRaceTest.staleFillIsRejectedAndNextReadReturnsNewBody`, `PostBodyCasTest` 2건이 실패했다. 반면 `CacheFillConcurrencyTest` 는 같은 변형에서도 통과했다 — 이 경쟁은 읽기와 저장 사이의 매우 짧은 틈에서만 일어나 동시 실행으로는 거의 잡히지 않는다. 따라서 **결정적 증거는 spy 기반 재현 테스트**이고, 동시성 테스트는 최종 정합성을 보는 스모크 테스트다.
+
+**`CacheQueryTraceTest`**: 상세 조회의 SQL 은 miss 12문장 / hit 8문장으로 **변함없다.** Redis 호출(클라이언트가 보낸 명령)은 miss 6건(`MGET`(버전+본문), `MGET`(작성자 요약), `EVALSHA`, `SET`(작성자 요약), `HGET`, `HINCRBY`)·hit 4건(`MGET`, `MGET`, `HGET`, `HINCRBY`)으로 **이전과 같다** (이전: `GET`+`MGET`+`SET`×2+`HGET`+`HINCRBY`). Redis `INFO commandstats` 의 서버 측 명령 수는 miss 에서 Lua 내부의 `GET`·`SET` 이 잡혀 8건(`evalsha 1, get 1, set 2, mget 2, hget 1, hincrby 1`), hit 에서 4건이다. 변한 것은 miss 시 본문 저장이 `SET` 한 번에서 `EVALSHA` 한 번(스크립트 안에서 GET+SET)으로 바뀐 것이다.
+
+## 10. 남은 한계와 후속 후보
 
 - **Redis 단일 Pod, PVC 없음.** 캐시는 유실돼도 되지만 같은 인스턴스의 조회수 버퍼는 아니다. 이번에 `maxmemory 200mb` + `volatile-lru` 를 설정해 TTL 이 있는 캐시 키만 축출 대상이 되게 했다. TTL 이 없는 조회수 버퍼가 메모리를 다 쓰면 쓰기가 거부되므로 `used_memory` 모니터링이 필요하다.
 - **Redis 장애 시 조회수 버퍼는 여전히 필수 의존성**이다 (기존 코드, 이번 범위 밖). 캐시 쪽만 장애에 안전하다.
-- **채움 경쟁:** 8절에서 지연 이중 삭제로 완화했다. 채우기가 지연(1초)보다 길면 못 막고, 예약 중 재시작하면 두 번째 삭제가 사라진다. 이때는 TTL(최대 약 11분)이 마지막 안전장치다.
+- **채움 경쟁:** 게시글 본문은 9절의 버전 CAS 로 막았다. **작성자 요약(`user:{id}:summary`)은 같은 경쟁이 남아 있다** — DEL + TTL 만 쓴다(닉네임 변경이 드물어 범위에서 제외). 필요하면 `RedisCache.putIfVersion`/`invalidate` 가 키를 인자로 받으므로 같은 방식으로 확장할 수 있다.
 - 닉네임을 본문 캐시에 넣지 않았으므로 닉네임 변경은 `user:{id}:summary` 한 키만 지우면 된다.
 - Redis 가 응답 없이 멈추는 경우(연결은 되지만 응답이 없음)에는 요청마다 타임아웃(300ms)을 낸다. 회로 차단기(일정 시간 캐시 건너뛰기)는 넣지 않았다.
 - 남은 쿼리 3건 중 요청자 확인(`findById`)과 `is_liked` 를 줄이는 것은 별도 개선 후보다.
 
-## 10. 변경한 인프라 정의
+## 11. 변경한 인프라 정의
 
 | 파일 | 변경 |
 |---|---|
