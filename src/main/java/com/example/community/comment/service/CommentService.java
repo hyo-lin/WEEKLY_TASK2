@@ -20,6 +20,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 @Service
@@ -53,10 +54,18 @@ public class CommentService {
     @Transactional(readOnly = true)
     public CommentCursorResponse getComments(Long postId, Long cursor, int size) {
         Slice<Comment> slice = commentRepository.findAllByPostId(postId, cursor, PageRequest.of(0, size));
+
+        // 댓글 작성자 프로필 이미지는 한 번에 IN 조회 (댓글마다 단건 조회하던 N+1 제거)
+        List<Long> userIds = slice.getContent().stream()
+                .map(comment -> comment.getUser().getId())
+                .distinct()
+                .collect(Collectors.toList());
+        Map<Long, String> imageUrlMap = profileImageService.getImageUrlsByUserIds(userIds);
+
         List<CommentResponse> comments = slice.getContent().stream()
                 .map(comment -> CommentResponse.from(
                         comment,
-                        profileImageService.getImageUrl(comment.getUser().getId())
+                        imageUrlMap.get(comment.getUser().getId())   // 이미지 없는 사용자는 null
                 ))
                 .collect(Collectors.toList());
         return new CommentCursorResponse(comments, slice.hasNext());

@@ -99,11 +99,19 @@ public class PostService {
         userRepository.findById(userId)
                 .orElseThrow(() -> new GeneralException(StatusCode.USER_NOT_FOUND));
         Slice<Post> slice = postRepository.findAllActive(cursor, PageRequest.of(0, size));
+
+        // 작성자 프로필 이미지는 한 번에 IN 조회 (글마다 단건 조회하던 N+1 제거, searchPosts 와 같은 패턴)
+        List<Long> userIds = slice.getContent().stream()
+                .map(post -> post.getUser().getId())
+                .distinct()
+                .collect(Collectors.toList());
+        Map<Long, String> imageUrlMap = profileImageService.getImageUrlsByUserIds(userIds);
+
         List<PostResponse> posts = slice.getContent().stream()
                 .map(post -> PostResponse.from(post,
                         post.getViewCount() + viewCountBuffer.get(post.getId()),
                         List.of(),
-                        profileImageService.getImageUrl(post.getUser().getId()), false))
+                        imageUrlMap.get(post.getUser().getId()), false))   // 이미지 없는 사용자는 null
                 .collect(Collectors.toList());
         return new PostCursorResponse(posts, slice.hasNext());
     }
