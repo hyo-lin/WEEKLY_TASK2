@@ -98,6 +98,8 @@ class ReadCacheTest extends ConcurrencyTestSupport {
         postService.updatePost(postId, author, updateReq("수정 후", "새 본문"));
 
         assertThat(redis.hasKey(bodyKey(postId))).isFalse();   // 커밋 후 삭제됨
+        assertThat(redis.opsForValue().get("post:" + postId + ":ver")).isEqualTo("1");   // 버전이 올라갔다
+        assertThat(redis.getExpire("post:" + postId + ":ver")).isEqualTo(-1L);            // 버전 키는 TTL 이 없다
         PostResponse res = postService.getPost(viewer, postId);
         assertThat(res.getTitle()).isEqualTo("수정 후");
         assertThat(res.getContent()).isEqualTo("새 본문");

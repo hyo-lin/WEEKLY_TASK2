@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.connection.RedisConnection;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.*;
@@ -39,6 +40,27 @@ class CacheQueryTraceTest extends ConcurrencyTestSupport {
         return rows;
     }
 
+    /** Redis INFO commandstats 의 명령별 호출 수 (조회수 버퍼 HGET·HINCRBY 도 같이 잡힌다). */
+    private Map<String, Long> redisCalls() {
+        Map<String, Long> calls = new TreeMap<>();
+        try (RedisConnection c = redis.getConnectionFactory().getConnection()) {
+            Properties info = c.serverCommands().info("commandstats");
+            info.forEach((k, v) -> {
+                String name = String.valueOf(k).replace("cmdstat_", "");
+                if (name.equals("info")) return;
+                calls.put(name, Long.parseLong(String.valueOf(v).split(",")[0].replace("calls=", "")));
+            });
+        }
+        return calls;
+    }
+
+    private void printRedis(String title, Map<String, Long> before, Map<String, Long> after) {
+        Map<String, Long> delta = new TreeMap<>();
+        after.forEach((k, v) -> { long d = v - before.getOrDefault(k, 0L); if (d > 0) delta.put(k, d); });
+        long total = delta.values().stream().mapToLong(Long::longValue).sum();
+        System.out.println("[TRACE] REDIS " + title + " total=" + total + " " + delta);
+    }
+
     private void print(String title, List<String> rows) {
         System.out.println("[TRACE] === " + title + " (" + rows.size() + " statements)");
         int n = 0;
@@ -59,7 +81,12 @@ class CacheQueryTraceTest extends ConcurrencyTestSupport {
             Set<String> keys = redis.keys(pattern);
             if (keys != null && !keys.isEmpty()) redis.delete(keys);
         }
+        Map<String, Long> r0 = redisCalls();
         print("detail cold, cache=" + mode, trace(() -> postService.getPost(users.get(1), postId)));
+        Map<String, Long> r1 = redisCalls();
         print("detail warm, cache=" + mode, trace(() -> postService.getPost(users.get(1), postId)));
+        Map<String, Long> r2 = redisCalls();
+        printRedis("detail cold (miss)", r0, r1);
+        printRedis("detail warm (hit)", r1, r2);
     }
 }
