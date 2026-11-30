@@ -9,6 +9,7 @@ import com.example.community.global.cache.RedisCache;
 import com.example.community.image.service.PostImageService;
 import com.example.community.image.service.ProfileImageService;
 import com.example.community.post.cache.PostBody;
+import com.example.community.post.dto.projection.PostBodyRow;
 import com.example.community.post.dto.projection.PostCounters;
 import com.example.community.post.dto.projection.PostSearchProjection;
 import com.example.community.post.dto.request.PostCreateRequest;
@@ -180,10 +181,10 @@ public class PostService {
     }
 
     private PostBody loadAndCacheBody(Long postId) {
-        Post post = postRepository.findActiveById(postId)
+        PostBodyRow row = postRepository.findBodyById(postId)
                 .orElseThrow(() -> new GeneralException(StatusCode.POST_NOT_FOUND));
-        PostBody body = new PostBody(post.getId(), post.getTitle(), post.getContent(), post.getUser().getId(),
-                post.getCreatedAt(), postImageService.getImageUrls(postId));
+        PostBody body = new PostBody(row.getPostId(), row.getTitle(), row.getContent(), row.getUserId(),
+                row.getCreatedAt(), postImageService.getImageUrls(postId));
         postBodyCache.put(CacheKeys.postBody(postId), body);
         return body;
     }

@@ -1,5 +1,6 @@
 package com.example.community.post.repository;
 
+import com.example.community.post.dto.projection.PostBodyRow;
 import com.example.community.post.dto.projection.PostCounters;
 import com.example.community.post.dto.projection.PostSearchProjection;
 import com.example.community.post.model.Post;
@@ -28,9 +29,11 @@ public interface PostRepository extends JpaRepository<Post, Long> {
             "FROM Post p LEFT JOIN PostStats s ON s.postId = p.id WHERE p.id = :id AND p.deletedAt IS NULL")
     Optional<PostCounters> findDetailCounters(@Param("id") Long id);
 
-    // 본문 캐시를 채울 때 쓰는 단건 조회 (카운터·stats 를 읽지 않는다)
-    @Query("SELECT p FROM Post p WHERE p.id = :id AND p.deletedAt IS NULL")
-    Optional<Post> findActiveById(@Param("id") Long id);
+    // 본문 캐시를 채울 때 쓰는 단건 조회. 엔티티(Post)로 읽으면 필수가 아닌 OneToOne(stats)이 즉시 로딩되어
+    // post_stats select 가 한 번 더 나가므로, 필요한 컬럼만 projection 으로 읽는다. (p.user.id 는 조인 없이 FK 컬럼을 읽는다)
+    @Query("SELECT p.id AS postId, p.title AS title, p.content AS content, p.user.id AS userId, p.createdAt AS createdAt " +
+            "FROM Post p WHERE p.id = :id AND p.deletedAt IS NULL")
+    Optional<PostBodyRow> findBodyById(@Param("id") Long id);
 
     // FULLTEXT 검색 (native query + Projection)
     @Query(value = "SELECT p.post_id as postId, u.user_id as userId, u.nickname as nickname, " +
