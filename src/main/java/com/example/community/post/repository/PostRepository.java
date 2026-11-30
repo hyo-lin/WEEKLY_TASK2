@@ -1,5 +1,6 @@
 package com.example.community.post.repository;
 
+import com.example.community.post.dto.projection.PostCounters;
 import com.example.community.post.dto.projection.PostSearchProjection;
 import com.example.community.post.model.Post;
 import org.springframework.data.domain.Pageable;
@@ -16,6 +17,15 @@ public interface PostRepository extends JpaRepository<Post, Long> {
 
     @Query("SELECT p FROM Post p LEFT JOIN FETCH p.user LEFT JOIN FETCH p.stats WHERE p.deletedAt IS NULL AND (:cursor IS NULL OR p.id < :cursor) ORDER BY p.id DESC")
     Slice<Post> findAllActive(@Param("cursor") Long cursor, Pageable pageable);
+
+    // 상세 조회의 카운터 + 삭제 여부 확인. 삭제된 글이면 결과가 없다(= 캐시에 본문이 남아 있어도 404).
+    @Query("SELECT p.viewCount AS viewCount, COALESCE(s.likeCount, 0) AS likeCount, COALESCE(s.commentCount, 0) AS commentCount " +
+            "FROM Post p LEFT JOIN PostStats s ON s.postId = p.id WHERE p.id = :id AND p.deletedAt IS NULL")
+    Optional<PostCounters> findDetailCounters(@Param("id") Long id);
+
+    // 본문 캐시를 채울 때 쓰는 단건 조회 (카운터·stats 를 읽지 않는다)
+    @Query("SELECT p FROM Post p WHERE p.id = :id AND p.deletedAt IS NULL")
+    Optional<Post> findActiveById(@Param("id") Long id);
 
     // FULLTEXT 검색 (native query + Projection)
     @Query(value = "SELECT p.post_id as postId, u.user_id as userId, u.nickname as nickname, " +

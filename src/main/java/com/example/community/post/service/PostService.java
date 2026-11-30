@@ -2,8 +2,14 @@ package com.example.community.post.service;
 
 import com.example.community.global.exception.GeneralException;
 import com.example.community.global.response.StatusCode;
+import com.example.community.global.cache.CacheInvalidator;
+import com.example.community.global.cache.CacheKeys;
+import com.example.community.global.cache.CacheProperties;
+import com.example.community.global.cache.RedisCache;
 import com.example.community.image.service.PostImageService;
 import com.example.community.image.service.ProfileImageService;
+import com.example.community.post.cache.PostBody;
+import com.example.community.post.dto.projection.PostCounters;
 import com.example.community.post.dto.projection.PostSearchProjection;
 import com.example.community.post.dto.request.PostCreateRequest;
 import com.example.community.post.dto.request.PostUpdateRequest;
@@ -15,8 +21,10 @@ import com.example.community.post.repository.PostStatsRepository;
 import com.example.community.postlike.repository.PostLikeRepository;
 import com.example.community.postview.buffer.ViewCountBuffer;
 import com.example.community.postview.event.PostViewedEvent;
+import com.example.community.user.cache.UserSummary;
 import com.example.community.user.model.User;
 import com.example.community.user.repository.UserRepository;
+import com.example.community.user.service.UserSummaryService;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Slice;
@@ -39,6 +47,10 @@ public class PostService {
     private final ViewCountBuffer viewCountBuffer;
     private final ProfileImageService profileImageService;
     private final PostLikeRepository postLikeRepository;
+    private final CacheProperties cacheProperties;
+    private final RedisCache<PostBody> postBodyCache;
+    private final UserSummaryService userSummaryService;
+    private final CacheInvalidator cacheInvalidator;
 
     // 게시글 검색
     @Transactional(readOnly = true)
@@ -120,6 +132,45 @@ public class PostService {
     // 게시글 상세조회, 이미지 URL 목록 포함
     @Transactional(readOnly = true)
     public PostResponse getPost(Long userId, Long postId) {
+        return cacheProperties.enabled() ? getPostCached(userId, postId) : getPostFromDb(userId, postId);
+    }
+
+    /*
+     * 캐시 경로. 본문(post:{id}:body)과 작성자 요약(user:{id}:summary)만 캐시에서 읽고, 나머지는 매번 DB·Redis 버퍼에서 합친다.
+     *
+     * 삭제된 글 처리: 카운터 쿼리(findDetailCounters)가 "deleted_at IS NULL" 조건을 포함하고, 이 쿼리는 캐시 hit 여부와 상관없이
+     * 항상 실행된다. 삭제된 글이면 결과가 없어 POST_NOT_FOUND 가 되고, 캐시에 본문이 남아 있어도(삭제 후 캐시 삭제 실패, 삭제 직전 채워진 값 등)
+     * 응답으로 나가지 않는다. 삭제 시 캐시 삭제는 커밋 후에 하는 정리일 뿐 정확성의 근거가 아니다.
+     * 본문 캐시 miss 일 때만 본문·이미지를 DB 에서 읽는다.
+     */
+    private PostResponse getPostCached(Long userId, Long postId) {
+        userRepository.findById(userId)
+                .orElseThrow(() -> new GeneralException(StatusCode.USER_NOT_FOUND));
+        PostCounters counters = postRepository.findDetailCounters(postId)
+                .orElseThrow(() -> new GeneralException(StatusCode.POST_NOT_FOUND));
+
+        PostBody body = postBodyCache.get(CacheKeys.postBody(postId))
+                .orElseGet(() -> loadAndCacheBody(postId));
+        UserSummary author = userSummaryService.get(body.userId());
+
+        int viewCount = counters.getViewCount() + viewCountBuffer.get(postId);
+        eventPublisher.publishEvent(new PostViewedEvent(postId));   // 캐시 hit 여도 조회수는 올라간다
+
+        boolean isLiked = postLikeRepository.existsByPostIdAndUserId(postId, userId);
+        return PostResponse.from(body, author, isLiked, counters.getLikeCount(), viewCount, counters.getCommentCount());
+    }
+
+    private PostBody loadAndCacheBody(Long postId) {
+        Post post = postRepository.findActiveById(postId)
+                .orElseThrow(() -> new GeneralException(StatusCode.POST_NOT_FOUND));
+        PostBody body = new PostBody(post.getId(), post.getTitle(), post.getContent(), post.getUser().getId(),
+                post.getCreatedAt(), postImageService.getImageUrls(postId));
+        postBodyCache.put(CacheKeys.postBody(postId), body);
+        return body;
+    }
+
+    // 캐시를 끈 경우의 기존 경로
+    private PostResponse getPostFromDb(Long userId, Long postId) {
         userRepository.findById(userId)
                 .orElseThrow(() -> new GeneralException(StatusCode.USER_NOT_FOUND));
         Post post = findPostOrThrow(postId);
@@ -145,6 +196,8 @@ public class PostService {
             postImageService.replaceImage(post, request.getAttachFileUrl());
         }
 
+        cacheInvalidator.evictPostBody(postId);   // 커밋 이후에 삭제
+
         List<String> imageUrls = postImageService.getImageUrls(postId);
         return PostResponse.from(post, post.getViewCount(), imageUrls,
                 profileImageService.getImageUrl(post.getUser().getId()),false);
@@ -160,6 +213,7 @@ public class PostService {
         postImageService.softDeleteImages(postId);     // DB에 바로 반영됨
         postLikeRepository.deleteByPostId(postId);
         post.delete();
+        cacheInvalidator.evictPostBody(postId);   // 커밋 이후에 삭제
     }
 
     // 공통: 게시글 조회 + 없으면 예외
