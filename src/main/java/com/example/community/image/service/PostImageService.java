@@ -1,5 +1,6 @@
 package com.example.community.image.service;
 
+import com.example.community.global.cache.CacheInvalidator;
 import com.example.community.global.exception.GeneralException;
 import com.example.community.global.response.StatusCode;
 import com.example.community.image.model.PostImage;
@@ -19,6 +20,7 @@ public class PostImageService {
 
     private final PostImageRepository postImageRepository;
     private final S3Service s3Service;
+    private final CacheInvalidator cacheInvalidator;
 
     public void assignPost(Post post, String imageUrl) {
         postImageRepository.save(PostImage.create(post, imageUrl));
@@ -31,6 +33,7 @@ public class PostImageService {
                     existing.delete();
                 });
         postImageRepository.save(PostImage.create(post, imageUrl));
+        cacheInvalidator.evictPostBody(post.getId());   // 본문 캐시의 imageUrls 가 바뀐다. 커밋 이후에 버전 증가+삭제
     }
 
     public void softDeleteImages(Long postId) {
@@ -39,6 +42,7 @@ public class PostImageService {
                     s3Service.deleteFile(image.getImageUrl());
                     image.delete();
                 });
+        cacheInvalidator.evictPostBody(postId);   // 커밋 이후에 버전 증가+삭제
     }
 
     @Transactional(readOnly = true)

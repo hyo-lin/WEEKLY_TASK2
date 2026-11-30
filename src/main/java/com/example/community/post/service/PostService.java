@@ -3,7 +3,6 @@ package com.example.community.post.service;
 import com.example.community.global.exception.GeneralException;
 import com.example.community.global.response.StatusCode;
 import com.example.community.global.cache.CacheInvalidator;
-import com.example.community.global.cache.CacheFillHook;
 import com.example.community.global.cache.CacheKeys;
 import com.example.community.global.cache.CacheProperties;
 import com.example.community.global.cache.RedisCache;
@@ -35,6 +34,7 @@ import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Collectors;
 
 @Service
@@ -53,7 +53,6 @@ public class PostService {
     private final RedisCache<PostBody> postBodyCache;
     private final UserSummaryService userSummaryService;
     private final CacheInvalidator cacheInvalidator;
-    private final CacheFillHook cacheFillHook;
 
     // 게시글 검색
     @Transactional(readOnly = true)
@@ -161,18 +160,33 @@ public class PostService {
      * 캐시 경로. 본문(post:{id}:body)과 작성자 요약(user:{id}:summary)만 캐시에서 읽고, 나머지는 매번 DB·Redis 버퍼에서 합친다.
      *
      * 삭제된 글 처리: 카운터 쿼리(findDetailCounters)가 "deleted_at IS NULL" 조건을 포함하고, 이 쿼리는 캐시 hit 여부와 상관없이
-     * 항상 실행된다. 삭제된 글이면 결과가 없어 POST_NOT_FOUND 가 되고, 캐시에 본문이 남아 있어도(삭제 후 캐시 삭제 실패, 삭제 직전 채워진 값 등)
+     * 항상 실행된다. 삭제된 글이면 결과가 없어 POST_NOT_FOUND 가 되고, 캐시에 본문이 남아 있어도(삭제 후 캐시 삭제 실패 등)
      * 응답으로 나가지 않는다. 삭제 시 캐시 삭제는 커밋 후에 하는 정리일 뿐 정확성의 근거가 아니다.
-     * 본문 캐시 miss 일 때만 본문·이미지를 DB 에서 읽는다.
+     *
+     * 채움 경쟁 방지(버전 CAS):
+     *  ① 버전(post:{id}:ver)과 본문 캐시를 "DB 를 읽기 전에" 한 번에(MGET) 읽는다.
+     *  ② miss 면 DB 에서 본문을 읽는다.
+     *  ③ ①에서 읽은 버전이 지금도 같을 때만 캐시에 저장한다(Lua CAS). 작성자는 수정 커밋 후 버전을 INCR 하므로,
+     *     ①~③ 사이에 수정이 커밋·무효화됐다면 옛 본문을 읽은 이 요청의 저장은 거부된다.
+     *  ①이 ②보다 먼저여야 하는 이유: 반대(DB 읽고 버전 읽기)면, DB 를 읽은 뒤 작성자가 수정을 커밋하고 버전을 올린 다음에 버전을
+     *  읽게 되어 "옛 본문 + 새 버전"이 짝지어져 CAS 를 통과해 버린다. 버전을 먼저 읽으면 그 옛 본문에는 반드시 옛 버전이 붙는다.
+     *  이 메서드는 읽기 트랜잭션이고 MySQL 기본 격리 수준(REPEATABLE READ)은 트랜잭션의 "첫 SELECT" 시점에 스냅샷을 잡으므로,
+     *  ①은 트랜잭션의 첫 DB 문장(요청자 조회)보다도 먼저 실행한다.
+     *  Redis 오류면 ①이 빈 값을 돌려주어 캐시를 건너뛰고 DB 결과만 응답한다.
      */
     private PostResponse getPostCached(Long userId, Long postId) {
+        String versionKey = CacheKeys.postVersion(postId);
+        Optional<RedisCache.Versioned<PostBody>> cached = postBodyCache.getWithVersion(versionKey, CacheKeys.postBody(postId));   // ① (DB 보다 먼저)
+
         userRepository.findById(userId)
                 .orElseThrow(() -> new GeneralException(StatusCode.USER_NOT_FOUND));
         PostCounters counters = postRepository.findDetailCounters(postId)
                 .orElseThrow(() -> new GeneralException(StatusCode.POST_NOT_FOUND));
 
-        PostBody body = postBodyCache.get(CacheKeys.postBody(postId))
-                .orElseGet(() -> loadAndCacheBody(postId));
+        PostBody body = cached.map(RedisCache.Versioned::value).orElse(null);
+        if (body == null) {
+            body = loadAndCacheBody(postId, cached.map(RedisCache.Versioned::version).orElse(null));   // ② ③
+        }
         UserSummary author = userSummaryService.get(body.userId());
 
         int viewCount = counters.getViewCount() + viewCountBuffer.get(postId);
@@ -182,13 +196,15 @@ public class PostService {
         return PostResponse.from(body, author, isLiked, counters.getLikeCount(), viewCount, counters.getCommentCount());
     }
 
-    private PostBody loadAndCacheBody(Long postId) {
-        PostBodyRow row = postRepository.findBodyById(postId)
+    /** @param versionBeforeRead ①에서 DB 읽기 전에 읽어 둔 버전. null 이면 Redis 오류였으므로 저장하지 않는다. */
+    private PostBody loadAndCacheBody(Long postId, String versionBeforeRead) {
+        PostBodyRow row = postRepository.findBodyById(postId)                                    // ②
                 .orElseThrow(() -> new GeneralException(StatusCode.POST_NOT_FOUND));
         PostBody body = new PostBody(row.getPostId(), row.getTitle(), row.getContent(), row.getUserId(),
                 row.getCreatedAt(), postImageService.getImageUrls(postId));
-        cacheFillHook.beforeStore(CacheKeys.postBody(postId));   // DB 조회 후 ~ 캐시 저장 전 (운영에서는 no-op)
-        postBodyCache.put(CacheKeys.postBody(postId), body);
+        if (versionBeforeRead != null) {
+            postBodyCache.putIfVersion(CacheKeys.postVersion(postId), CacheKeys.postBody(postId), versionBeforeRead, body);   // ③
+        }
         return body;
     }
 
