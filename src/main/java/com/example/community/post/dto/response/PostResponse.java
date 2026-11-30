@@ -66,6 +66,24 @@ public class PostResponse {
         );
     }
 
+    // 목록(캐시 경로) - 닉네임·프로필 이미지는 작성자 요약 캐시에서 온다. post.getUser() 는 id 만 읽는다.
+    public static PostResponse from(Post post, UserSummary author, int viewCount) {
+        return new PostResponse(
+                post.getId(),
+                post.getTitle(),
+                post.getContent(),
+                post.getUser().getId(),
+                author.nickname(),
+                false,
+                post.getLikeCount(),
+                viewCount,
+                post.getCommentCount(),
+                author.profileImageUrl(),
+                List.of(),
+                post.getCreatedAt()
+        );
+    }
+
     // 상세(캐시 경로) - 본문 캐시 + 작성자 요약 + 카운터를 합친다
     public static PostResponse from(PostBody body, UserSummary author, boolean isLiked,
                                     int likeCount, int viewCount, int commentCount) {

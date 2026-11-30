@@ -18,6 +18,11 @@ public interface PostRepository extends JpaRepository<Post, Long> {
     @Query("SELECT p FROM Post p LEFT JOIN FETCH p.user LEFT JOIN FETCH p.stats WHERE p.deletedAt IS NULL AND (:cursor IS NULL OR p.id < :cursor) ORDER BY p.id DESC")
     Slice<Post> findAllActive(@Param("cursor") Long cursor, Pageable pageable);
 
+    // 캐시 경로용 목록 쿼리. 작성자는 user:{id}:summary 캐시에서 읽으므로 user 를 fetch 하지 않는다(작성자는 id 만 쓰는 프록시).
+    // user 조인이 없어 post PK 역방향 스캔 + LIMIT 조기 종료 계획이 그대로 유지된다.
+    @Query("SELECT p FROM Post p LEFT JOIN FETCH p.stats WHERE p.deletedAt IS NULL AND (:cursor IS NULL OR p.id < :cursor) ORDER BY p.id DESC")
+    Slice<Post> findAllActiveWithoutUser(@Param("cursor") Long cursor, Pageable pageable);
+
     // 상세 조회의 카운터 + 삭제 여부 확인. 삭제된 글이면 결과가 없다(= 캐시에 본문이 남아 있어도 404).
     @Query("SELECT p.viewCount AS viewCount, COALESCE(s.likeCount, 0) AS likeCount, COALESCE(s.commentCount, 0) AS commentCount " +
             "FROM Post p LEFT JOIN PostStats s ON s.postId = p.id WHERE p.id = :id AND p.deletedAt IS NULL")

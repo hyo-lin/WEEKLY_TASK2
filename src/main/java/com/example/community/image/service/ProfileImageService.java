@@ -1,5 +1,6 @@
 package com.example.community.image.service;
 
+import com.example.community.global.cache.CacheInvalidator;
 import com.example.community.global.exception.GeneralException;
 import com.example.community.global.response.StatusCode;
 import com.example.community.image.model.ProfileImage;
@@ -20,6 +21,7 @@ public class ProfileImageService {
 
     private final ProfileImageRepository profileImageRepository;
     private final S3Service s3Service;
+    private final CacheInvalidator cacheInvalidator;
 
     public void saveImage(User user, String imageUrl) {
         profileImageRepository.save(ProfileImage.create(user, imageUrl));
@@ -31,6 +33,7 @@ public class ProfileImageService {
                 .orElseThrow(() -> new GeneralException(StatusCode.IMAGE_NOT_FOUND));
         s3Service.deleteFile(image.getImageUrl());
         image.delete();
+        cacheInvalidator.evictUserSummary(userId);   // 커밋 이후에 삭제
     }
 
     // 단건 조회 - userId 딱 1개
@@ -58,6 +61,7 @@ public class ProfileImageService {
         profileImageRepository.findByUserIdAndDeletedAtIsNull(user.getId())
                 .ifPresent(existing -> existing.delete());
         profileImageRepository.save(ProfileImage.create(user, imageUrl));
+        cacheInvalidator.evictUserSummary(user.getId());
     }
 
     public void deleteIfExists(Long userId) {
@@ -65,6 +69,7 @@ public class ProfileImageService {
                 .ifPresent(image -> {
                     s3Service.deleteFile(image.getImageUrl());
                     image.delete();
+                    cacheInvalidator.evictUserSummary(userId);
                 });
     }
 }

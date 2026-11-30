@@ -28,6 +28,19 @@ public class CommentResponse {
     @JsonProperty("created_at")
     private LocalDateTime createdAt;
 
+    // 캐시 경로 - 닉네임·프로필 이미지는 작성자 요약 캐시에서 온다. comment.getUser() 는 id 만 읽는다.
+    public static CommentResponse from(Comment comment, String nickname, String profileImageUrl) {
+        return new CommentResponse(
+                comment.getId(),
+                comment.getPost().getId(),
+                comment.getUser().getId(),
+                nickname,
+                comment.getContent(),
+                profileImageUrl,
+                comment.getCreatedAt()
+        );
+    }
+
     public static CommentResponse from(Comment comment, String profileImageUrl) {
         return new CommentResponse(
                 comment.getId(),

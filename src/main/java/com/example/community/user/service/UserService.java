@@ -1,5 +1,6 @@
 package com.example.community.user.service;
 
+import com.example.community.global.cache.CacheInvalidator;
 import com.example.community.global.exception.GeneralException;
 import com.example.community.global.response.StatusCode;
 import com.example.community.image.service.ProfileImageService;
@@ -22,6 +23,7 @@ public class UserService {
     private final UserRepository userRepository;
     private final ProfileImageService profileImageService;
     private final BCryptPasswordEncoder passwordEncoder;
+    private final CacheInvalidator cacheInvalidator;
 
 
     @Transactional
@@ -77,6 +79,8 @@ public class UserService {
             profileImageService.deleteIfExists(userId);
         }
 
+        cacheInvalidator.evictUserSummary(userId);   // 닉네임·프로필 이미지가 바뀌었을 수 있다. 커밋 이후에 삭제
+
         String profileImageUrl = profileImageService.getImageUrl(userId);
         return UserResponse.from(user, profileImageUrl);
     }
@@ -98,6 +102,7 @@ public class UserService {
         }
         profileImageService.deleteIfExists(userId);
         user.delete();  // deleteById 대신 소프트딜리트
+        cacheInvalidator.evictUserSummary(userId);
     }
     // 유저 조회 공통 메서드
     private User findUserOrThrow(Long userId){

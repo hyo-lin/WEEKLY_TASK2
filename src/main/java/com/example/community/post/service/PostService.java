@@ -108,6 +108,25 @@ public class PostService {
     // 목록에서는 이미지 미포함
     @Transactional(readOnly = true)
     public PostCursorResponse getPosts(Long userId, Long cursor, int size) {
+        return cacheProperties.enabled() ? getPostsCached(userId, cursor, size) : getPostsFromDb(userId, cursor, size);
+    }
+
+    // 캐시 경로: 어떤 글이 들어가는지는 DB 쿼리로 정하고, 작성자 닉네임·프로필 이미지는 user:{id}:summary 를 MGET 으로 읽는다
+    private PostCursorResponse getPostsCached(Long userId, Long cursor, int size) {
+        userRepository.findById(userId)
+                .orElseThrow(() -> new GeneralException(StatusCode.USER_NOT_FOUND));
+        Slice<Post> slice = postRepository.findAllActiveWithoutUser(cursor, PageRequest.of(0, size));
+        Map<Long, UserSummary> authors = userSummaryService.getAll(
+                slice.getContent().stream().map(post -> post.getUser().getId()).toList());
+        List<PostResponse> posts = slice.getContent().stream()
+                .map(post -> PostResponse.from(post, authors.get(post.getUser().getId()),
+                        post.getViewCount() + viewCountBuffer.get(post.getId())))
+                .collect(Collectors.toList());
+        return new PostCursorResponse(posts, slice.hasNext());
+    }
+
+    // 캐시를 끈 경우의 기존 경로 (#51)
+    private PostCursorResponse getPostsFromDb(Long userId, Long cursor, int size) {
         userRepository.findById(userId)
                 .orElseThrow(() -> new GeneralException(StatusCode.USER_NOT_FOUND));
         Slice<Post> slice = postRepository.findAllActive(cursor, PageRequest.of(0, size));
