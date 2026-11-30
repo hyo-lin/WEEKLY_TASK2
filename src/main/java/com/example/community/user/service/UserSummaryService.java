@@ -1,5 +1,6 @@
 package com.example.community.user.service;
 
+import com.example.community.global.cache.CacheFillHook;
 import com.example.community.global.cache.CacheKeys;
 import com.example.community.global.cache.RedisCache;
 import com.example.community.global.exception.GeneralException;
@@ -24,6 +25,7 @@ public class UserSummaryService {
     private final UserRepository userRepository;
     private final ProfileImageService profileImageService;
     private final RedisCache<UserSummary> cache;
+    private final CacheFillHook cacheFillHook;
 
     public UserSummary get(Long userId) {
         UserSummary summary = getAll(List.of(userId)).get(userId);
@@ -51,6 +53,7 @@ public class UserSummaryService {
             result.put(user.getId(), s);
             toCache.put(CacheKeys.userSummary(user.getId()), s);
         }
+        toCache.keySet().forEach(cacheFillHook::beforeStore);   // DB 조회 후 ~ 캐시 저장 전 (운영에서는 no-op)
         cache.putAll(toCache);   // 한 번의 왕복으로 채운다
         return result;
     }

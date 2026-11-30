@@ -3,6 +3,7 @@ package com.example.community.post.service;
 import com.example.community.global.exception.GeneralException;
 import com.example.community.global.response.StatusCode;
 import com.example.community.global.cache.CacheInvalidator;
+import com.example.community.global.cache.CacheFillHook;
 import com.example.community.global.cache.CacheKeys;
 import com.example.community.global.cache.CacheProperties;
 import com.example.community.global.cache.RedisCache;
@@ -52,6 +53,7 @@ public class PostService {
     private final RedisCache<PostBody> postBodyCache;
     private final UserSummaryService userSummaryService;
     private final CacheInvalidator cacheInvalidator;
+    private final CacheFillHook cacheFillHook;
 
     // 게시글 검색
     @Transactional(readOnly = true)
@@ -185,6 +187,7 @@ public class PostService {
                 .orElseThrow(() -> new GeneralException(StatusCode.POST_NOT_FOUND));
         PostBody body = new PostBody(row.getPostId(), row.getTitle(), row.getContent(), row.getUserId(),
                 row.getCreatedAt(), postImageService.getImageUrls(postId));
+        cacheFillHook.beforeStore(CacheKeys.postBody(postId));   // DB 조회 후 ~ 캐시 저장 전 (운영에서는 no-op)
         postBodyCache.put(CacheKeys.postBody(postId), body);
         return body;
     }
