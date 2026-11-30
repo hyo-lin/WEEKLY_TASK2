@@ -4,10 +4,13 @@ import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.connection.RedisStringCommands.SetOption;
 import org.springframework.data.redis.core.RedisCallback;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.types.Expiration;
 import org.springframework.data.redis.serializer.RedisSerializer;
+import org.springframework.data.redis.serializer.StringRedisSerializer;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
@@ -26,12 +29,88 @@ public class RedisCache<T> {
     private final RedisTemplate<String, T> template;
     private final CacheProperties props;
     private final MeterRegistry meters;
+    private final RedisScript<Long> casSetScript;
+    private final RedisScript<Long> bumpVersionScript;
 
-    public RedisCache(String name, RedisTemplate<String, T> template, CacheProperties props, MeterRegistry meters) {
+    public RedisCache(String name, RedisTemplate<String, T> template, CacheProperties props, MeterRegistry meters,
+                      RedisScript<Long> casSetScript, RedisScript<Long> bumpVersionScript) {
         this.name = name;
         this.template = template;
         this.props = props;
         this.meters = meters;
+        this.casSetScript = casSetScript;
+        this.bumpVersionScript = bumpVersionScript;
+    }
+
+    /** 버전 키와 값 키를 한 번에(MGET) 읽은 결과. 버전 키가 없으면 "0", 값이 없으면 value 는 null(miss). */
+    public record Versioned<V>(String version, V value) {
+    }
+
+    /**
+     * 버전 키와 값 키를 한 번의 MGET 으로 읽는다. <b>채움 경쟁을 막으려면 DB 를 읽기 전에 호출해야 한다.</b>
+     * 읽은 버전은 이후 {@link #putIfVersion} 의 기준이 된다. Redis 오류면 빈 Optional — 호출한 쪽은 캐시를 건너뛰고 DB 결과만 쓴다.
+     */
+    @SuppressWarnings("unchecked")
+    public Optional<Versioned<T>> getWithVersion(String versionKey, String key) {
+        if (!enabled()) return Optional.empty();
+        try {
+            RedisSerializer<String> keySerializer = (RedisSerializer<String>) template.getKeySerializer();
+            RedisSerializer<T> valueSerializer = (RedisSerializer<T>) template.getValueSerializer();
+            List<byte[]> raw = template.execute((RedisCallback<List<byte[]>>) connection ->
+                    connection.stringCommands().mGet(keySerializer.serialize(versionKey), keySerializer.serialize(key)));
+            String version = raw == null || raw.get(0) == null ? "0" : new String(raw.get(0), StandardCharsets.UTF_8);
+            T value = null;
+            if (raw != null && raw.get(1) != null) {
+                try {
+                    value = valueSerializer.deserialize(raw.get(1));
+                } catch (Exception e) {
+                    // 읽을 수 없는 값은 miss 로 보고 DB 값으로 덮어쓴다 (영원히 건너뛰지 않도록)
+                    count("error", 1);
+                    log.warn("[cache:{}] 값 역직렬화 실패, miss 로 처리 key={} cause={}", name, key, e.toString());
+                }
+            }
+            count(value == null ? "miss" : "hit", 1);
+            return Optional.of(new Versioned<>(version, value));
+        } catch (Exception e) {
+            count("error", 1);
+            log.warn("[cache:{}] 버전·값 읽기 실패, 캐시를 건너뛰고 DB 로 대체 key={} cause={}", name, key, e.toString());
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * 비교 후 저장(CAS, Lua). 현재 버전이 expectedVersion 과 같을 때만 TTL+지터로 저장한다.
+     * 다르면(그 사이 작성자가 수정·무효화함) 저장하지 않고 false. Redis 오류도 false(로그만).
+     * 다른 키·다른 캐시에도 쓸 수 있도록 키를 인자로 받는다.
+     */
+    @SuppressWarnings("unchecked")
+    public boolean putIfVersion(String versionKey, String key, String expectedVersion, T value) {
+        if (!enabled()) return false;
+        try {
+            RedisSerializer<T> valueSerializer = (RedisSerializer<T>) template.getValueSerializer();
+            String json = new String(valueSerializer.serialize(value), StandardCharsets.UTF_8);
+            long ttlSeconds = Math.max(1, ttlWithJitter().toSeconds());
+            Long result = template.execute(casSetScript, StringRedisSerializer.UTF_8, null,
+                    List.of(versionKey, key), expectedVersion, json, String.valueOf(ttlSeconds));
+            boolean stored = result != null && result == 1L;
+            if (!stored) {
+                count("cas_rejected", 1);   // 옛 값을 읽은 독자의 저장을 막았다
+            }
+            return stored;
+        } catch (Exception e) {
+            log.warn("[cache:{}] CAS 저장 실패(캐시 건너뜀) key={} cause={}", name, key, e.toString());
+            return false;
+        }
+    }
+
+    /** 버전을 올리고 값을 지운다 (INCR + DEL 을 Lua 한 스크립트로 원자 실행). 실패하면 로그만 — 값은 TTL 에 만료된다. */
+    public void invalidate(String versionKey, String key) {
+        if (!enabled()) return;
+        try {
+            template.execute(bumpVersionScript, StringRedisSerializer.UTF_8, null, List.of(versionKey, key));
+        } catch (Exception e) {
+            log.warn("[cache:{}] 무효화(버전 증가+삭제) 실패, TTL 로 만료됨 key={} cause={}", name, key, e.toString());
+        }
     }
 
     public boolean enabled() {
