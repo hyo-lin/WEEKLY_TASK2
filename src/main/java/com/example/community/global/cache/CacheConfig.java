@@ -16,6 +16,7 @@ import org.springframework.data.redis.connection.lettuce.LettuceConnectionFactor
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
+import java.util.List;
 import org.springframework.data.redis.serializer.JacksonJsonRedisSerializer;
 import org.springframework.data.redis.serializer.StringRedisSerializer;
 import tools.jackson.databind.DeserializationFeature;
@@ -65,24 +66,35 @@ public class CacheConfig {
         return script("redis/cas_set.lua");
     }
 
-    /** 버전 INCR + 값 DEL 을 원자적으로. */
+    /** 새 토큰 SET + 값 DEL 을 원자적으로. */
     @Bean
     public DefaultRedisScript<Long> bumpVersionScript() {
         return script("redis/bump_version.lua");
     }
 
+    /** 독자 읽기: 토큰 + 값을 한 번에, 키가 없으면 새 토큰 생성. */
+    @Bean
+    public DefaultRedisScript<List> readOrInitScript() {
+        DefaultRedisScript<List> script = new DefaultRedisScript<>();
+        script.setLocation(new ClassPathResource("redis/read_or_init.lua"));
+        script.setResultType(List.class);
+        return script;
+    }
+
     @Bean
     public RedisCache<PostBody> postBodyCache(RedisTemplate<String, PostBody> postBodyRedisTemplate,
                                               CacheProperties props, MeterRegistry meters,
-                                              DefaultRedisScript<Long> casSetScript, DefaultRedisScript<Long> bumpVersionScript) {
-        return new RedisCache<>("post_body", postBodyRedisTemplate, props, meters, casSetScript, bumpVersionScript);
+                                              DefaultRedisScript<Long> casSetScript, DefaultRedisScript<Long> bumpVersionScript,
+                                              DefaultRedisScript<List> readOrInitScript) {
+        return new RedisCache<>("post_body", postBodyRedisTemplate, props, meters, casSetScript, bumpVersionScript, readOrInitScript);
     }
 
     @Bean
     public RedisCache<UserSummary> userSummaryCache(RedisTemplate<String, UserSummary> userSummaryRedisTemplate,
                                                     CacheProperties props, MeterRegistry meters,
-                                                    DefaultRedisScript<Long> casSetScript, DefaultRedisScript<Long> bumpVersionScript) {
-        return new RedisCache<>("user_summary", userSummaryRedisTemplate, props, meters, casSetScript, bumpVersionScript);
+                                                    DefaultRedisScript<Long> casSetScript, DefaultRedisScript<Long> bumpVersionScript,
+                                              DefaultRedisScript<List> readOrInitScript) {
+        return new RedisCache<>("user_summary", userSummaryRedisTemplate, props, meters, casSetScript, bumpVersionScript, readOrInitScript);
     }
 
     private DefaultRedisScript<Long> script(String classpathLocation) {

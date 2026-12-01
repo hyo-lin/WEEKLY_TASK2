@@ -39,7 +39,7 @@ class ReadCacheImagePathsTest extends CachePostFixture {
         update("제목만 수정", "본문", "https://x/b.png");
         assertThat(postService.getPost(viewer, postId).getImageUrls()).containsExactly("https://x/b.png");
         assertThat(redis.opsForValue().get(bodyKey(postId))).contains("https://x/b.png").doesNotContain("https://x/a.png");
-        assertThat(redis.opsForValue().get(verKey(postId))).isEqualTo("5");   // 수정 3회 × (PostService + PostImageService 무효화)에서 이미지가 바뀐 2회는 2번씩 → 2+1+2
+        assertThat(redis.opsForValue().get(verKey(postId))).isNotNull();   // 버전은 이제 세대 토큰이라 횟수를 세지 않는다(수정마다 새 토큰으로 바뀜)
     }
 
     @Test

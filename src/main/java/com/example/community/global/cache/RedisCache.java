@@ -16,6 +16,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
@@ -31,38 +32,45 @@ public class RedisCache<T> {
     private final MeterRegistry meters;
     private final RedisScript<Long> casSetScript;
     private final RedisScript<Long> bumpVersionScript;
+    private final RedisScript<List> readOrInitScript;
 
     public RedisCache(String name, RedisTemplate<String, T> template, CacheProperties props, MeterRegistry meters,
-                      RedisScript<Long> casSetScript, RedisScript<Long> bumpVersionScript) {
+                      RedisScript<Long> casSetScript, RedisScript<Long> bumpVersionScript, RedisScript<List> readOrInitScript) {
         this.name = name;
         this.template = template;
         this.props = props;
         this.meters = meters;
         this.casSetScript = casSetScript;
         this.bumpVersionScript = bumpVersionScript;
+        this.readOrInitScript = readOrInitScript;
     }
 
-    /** 버전 키와 값 키를 한 번에(MGET) 읽은 결과. 버전 키가 없으면 "0", 값이 없으면 value 는 null(miss). */
+    /** 독자가 읽은 결과. version 은 이번 세대 토큰(버전 키가 없었다면 방금 만든 토큰), 값이 없으면 value 는 null(miss). */
     public record Versioned<V>(String version, V value) {
     }
 
     /**
-     * 버전 키와 값 키를 한 번의 MGET 으로 읽는다. <b>채움 경쟁을 막으려면 DB 를 읽기 전에 호출해야 한다.</b>
-     * 읽은 버전은 이후 {@link #putIfVersion} 의 기준이 된다. Redis 오류면 빈 Optional — 호출한 쪽은 캐시를 건너뛰고 DB 결과만 쓴다.
+     * 토큰과 값을 Lua 한 번(read_or_init.lua)으로 읽는다. 버전 키가 없으면 새 토큰(UUID, Java 에서 생성)을 만들어 두고 그 토큰을 돌려준다.
+     * <b>채움 경쟁을 막으려면 DB 를 읽기 전에 호출해야 한다.</b> 받은 토큰은 이후 {@link #putIfVersion} 의 기준이 된다.
+     * Redis 오류면 빈 Optional — 호출한 쪽은 캐시를 건너뛰고 DB 결과만 쓴다.
      */
-    @SuppressWarnings("unchecked")
+    @SuppressWarnings({"unchecked", "rawtypes"})
     public Optional<Versioned<T>> getWithVersion(String versionKey, String key) {
         if (!enabled()) return Optional.empty();
         try {
-            RedisSerializer<String> keySerializer = (RedisSerializer<String>) template.getKeySerializer();
             RedisSerializer<T> valueSerializer = (RedisSerializer<T>) template.getValueSerializer();
-            List<byte[]> raw = template.execute((RedisCallback<List<byte[]>>) connection ->
-                    connection.stringCommands().mGet(keySerializer.serialize(versionKey), keySerializer.serialize(key)));
-            String version = raw == null || raw.get(0) == null ? "0" : new String(raw.get(0), StandardCharsets.UTF_8);
+            // 목록 원소(byte[])를 변환 없이 그대로 받고, 값은 아래에서 JSON 직렬화기로 읽는다
+            RedisSerializer<List> bytesAsIs = (RedisSerializer) RedisSerializer.byteArray();
+            List<Object> raw = (List<Object>) template.execute(readOrInitScript, StringRedisSerializer.UTF_8, bytesAsIs,
+                    List.of(versionKey, key), UUID.randomUUID().toString());
+            if (raw == null || raw.isEmpty() || !(raw.get(0) instanceof byte[] tokenBytes)) {
+                throw new IllegalStateException("read_or_init 응답 없음");
+            }
+            String version = new String(tokenBytes, StandardCharsets.UTF_8);
             T value = null;
-            if (raw != null && raw.get(1) != null) {
+            if (raw.size() > 1 && raw.get(1) instanceof byte[] valueBytes) {
                 try {
-                    value = valueSerializer.deserialize(raw.get(1));
+                    value = valueSerializer.deserialize(valueBytes);
                 } catch (Exception e) {
                     // 읽을 수 없는 값은 miss 로 보고 DB 값으로 덮어쓴다 (영원히 건너뛰지 않도록)
                     count("error", 1);
@@ -79,8 +87,8 @@ public class RedisCache<T> {
     }
 
     /**
-     * 비교 후 저장(CAS, Lua). 현재 버전이 expectedVersion 과 같을 때만 TTL+지터로 저장한다.
-     * 다르면(그 사이 작성자가 수정·무효화함) 저장하지 않고 false. Redis 오류도 false(로그만).
+     * 비교 후 저장(CAS, Lua). 버전 키가 있고 그 값이 expectedVersion(토큰)과 같을 때만 TTL+지터로 저장한다.
+     * 다르거나 키가 없으면(그 사이 작성자가 수정·무효화했거나 Redis 상태가 사라짐) 저장하지 않고 false. Redis 오류도 false(로그만).
      * 다른 키·다른 캐시에도 쓸 수 있도록 키를 인자로 받는다.
      */
     @SuppressWarnings("unchecked")
@@ -103,11 +111,11 @@ public class RedisCache<T> {
         }
     }
 
-    /** 버전을 올리고 값을 지운다 (INCR + DEL 을 Lua 한 스크립트로 원자 실행). 실패하면 로그만 — 값은 TTL 에 만료된다. */
+    /** 새 토큰(UUID)으로 버전을 바꾸고 값을 지운다 (SET + DEL 을 Lua 한 스크립트로 원자 실행). 실패하면 로그만 — 값은 TTL 에 만료된다. */
     public void invalidate(String versionKey, String key) {
         if (!enabled()) return;
         try {
-            template.execute(bumpVersionScript, StringRedisSerializer.UTF_8, null, List.of(versionKey, key));
+            template.execute(bumpVersionScript, StringRedisSerializer.UTF_8, null, List.of(versionKey, key), UUID.randomUUID().toString());
         } catch (Exception e) {
             log.warn("[cache:{}] 무효화(버전 증가+삭제) 실패, TTL 로 만료됨 key={} cause={}", name, key, e.toString());
         }

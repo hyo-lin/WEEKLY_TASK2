@@ -10,6 +10,8 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.*;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -28,22 +30,42 @@ class PostBodyCasTest extends ConcurrencyTestSupport {
     }
 
     @Test
-    void versionKeyAbsentBehavesAsZero() {
+    void absentVersionKeyGetsNewTokenOnRead() {
         Long id = newId();
         String ver = CacheKeys.postVersion(id), key = CacheKeys.postBody(id);
 
         RedisCache.Versioned<PostBody> read = cache.getWithVersion(ver, key).orElseThrow();
-        assertThat(read.version()).isEqualTo("0");   // 버전 키가 없으면 "0"
-        assertThat(read.value()).isNull();           // miss
+        assertThat(UUID.fromString(read.version())).isNotNull();                  // 키가 없으면 읽을 때 새 토큰(UUID)을 만든다
+        assertThat(redis.opsForValue().get(ver)).isEqualTo(read.version());       // 그 토큰이 버전 키로 저장됐다
+        assertThat(redis.getExpire(ver)).isEqualTo(-1L);                          // TTL 없음
+        assertThat(read.value()).isNull();                                        // miss
 
-        assertThat(cache.putIfVersion(ver, key, "0", body(id, "첫 저장"))).isTrue();   // 없는 버전 = "0" 과 같다
-        assertThat(redis.hasKey(ver)).isFalse();                                       // 저장이 버전 키를 만들지는 않는다
-        assertThat(redis.getExpire(key)).isBetween(590L, 660L);                        // TTL 10분 + 지터
+        assertThat(cache.putIfVersion(ver, key, read.version(), body(id, "첫 저장"))).isTrue();
+        assertThat(redis.getExpire(key)).isBetween(590L, 660L);                   // TTL 10분 + 지터
 
         RedisCache.Versioned<PostBody> hit = cache.getWithVersion(ver, key).orElseThrow();
+        assertThat(hit.version()).isEqualTo(read.version());                      // 토큰은 그대로
         assertThat(hit.value().title()).isEqualTo("첫 저장");
         assertThat(hit.value().createdAt()).isEqualTo(LocalDateTime.of(2026, 11, 30, 12, 0, 1, 123_456_000));   // Lua 로 저장한 JSON 도 그대로 읽힌다
         assertThat(hit.value().imageUrls()).containsExactly("https://x/a.png");
+    }
+
+    @Test
+    void concurrentReadersOfAbsentKeyShareOneToken() throws Exception {
+        Long id = newId();
+        String ver = CacheKeys.postVersion(id), key = CacheKeys.postBody(id);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CyclicBarrier barrier = new CyclicBarrier(2);
+        Callable<String> read = () -> {
+            barrier.await(5, TimeUnit.SECONDS);
+            return cache.getWithVersion(ver, key).orElseThrow().version();
+        };
+        Future<String> a = pool.submit(read), b = pool.submit(read);
+        String ta = a.get(10, TimeUnit.SECONDS), tb = b.get(10, TimeUnit.SECONDS);
+        pool.shutdown();
+
+        assertThat(ta).isEqualTo(tb);                                             // 같은 토큰을 공유한다
+        assertThat(redis.opsForValue().get(ver)).isEqualTo(ta);
     }
 
     @Test
@@ -51,42 +73,56 @@ class PostBodyCasTest extends ConcurrencyTestSupport {
         Long id = newId();
         String ver = CacheKeys.postVersion(id), key = CacheKeys.postBody(id);
 
-        // 독자: DB 를 읽기 전에 버전을 읽는다
+        // 독자: DB 를 읽기 전에 토큰을 받는다
         String readVersion = cache.getWithVersion(ver, key).orElseThrow().version();
-        // 작성자: 수정 커밋 후 버전 증가 + 삭제
+        // 작성자: 수정 커밋 후 새 토큰 + 삭제
         cache.invalidate(ver, key);
         // 독자: 옛 본문을 저장하려 한다 → 거부
         assertThat(cache.putIfVersion(ver, key, readVersion, body(id, "옛 본문"))).isFalse();
         assertThat(redis.hasKey(key)).isFalse();
 
-        // 새 버전을 읽은 독자는 저장할 수 있다
+        // 새 토큰을 읽은 독자는 저장할 수 있다
         String newVersion = cache.getWithVersion(ver, key).orElseThrow().version();
-        assertThat(newVersion).isEqualTo("1");
+        assertThat(newVersion).isNotEqualTo(readVersion);
         assertThat(cache.putIfVersion(ver, key, newVersion, body(id, "새 본문"))).isTrue();
         assertThat(cache.getWithVersion(ver, key).orElseThrow().value().title()).isEqualTo("새 본문");
     }
 
     @Test
-    void invalidateBumpsVersionAndDeletesValueAtomically() {
+    void invalidateReplacesTokenAndDeletesValueAtomically() {
         Long id = newId();
         String ver = CacheKeys.postVersion(id), key = CacheKeys.postBody(id);
-        assertThat(cache.putIfVersion(ver, key, "0", body(id, "v0"))).isTrue();
+        String first = cache.getWithVersion(ver, key).orElseThrow().version();
+        assertThat(cache.putIfVersion(ver, key, first, body(id, "v0"))).isTrue();
 
-        cache.invalidate(ver, key);                         // 버전 키가 없던 상태에서도 INCR 은 1 로 만든다
-        assertThat(redis.opsForValue().get(ver)).isEqualTo("1");
+        cache.invalidate(ver, key);
+        String second = redis.opsForValue().get(ver);
+        assertThat(second).isNotNull().isNotEqualTo(first);   // 새 토큰
         assertThat(redis.hasKey(key)).isFalse();
-        assertThat(redis.getExpire(ver)).isEqualTo(-1L);    // 버전 키는 TTL 이 없다 (volatile-lru 대상이 아님)
+        assertThat(redis.getExpire(ver)).isEqualTo(-1L);      // 버전 키는 TTL 이 없다 (volatile-lru 대상이 아님)
 
-        cache.invalidate(ver, key);                         // 값이 이미 없어도 버전은 오른다
-        assertThat(redis.opsForValue().get(ver)).isEqualTo("2");
+        cache.invalidate(ver, key);                           // 값이 이미 없어도 토큰은 바뀐다
+        assertThat(redis.opsForValue().get(ver)).isNotEqualTo(second);
+
+        redis.delete(ver);
+        cache.invalidate(ver, key);                           // 버전 키가 없던 상태에서도 새 토큰을 만든다
+        assertThat(redis.opsForValue().get(ver)).isNotNull();
     }
 
     @Test
-    void casRejectsEvenIfVersionKeyIsMissingButReaderSawNonZero() {
-        // 독자가 "3" 을 읽었는데 그 사이 버전 키가 사라진 경우(예: Redis 재시작) → 현재 "0" 과 달라 저장하지 않는다
+    void casRejectsWhenVersionKeyIsMissing() {
+        // 이전 규칙은 "없는 키 = 0" 이라 독자가 "0" 을 읽은 뒤 Redis 상태가 사라지면 옛 본문이 통과했다.
+        // 새 규칙: 키가 없으면 어떤 토큰이든 무조건 거부한다.
         Long id = newId();
         String ver = CacheKeys.postVersion(id), key = CacheKeys.postBody(id);
+        assertThat(cache.putIfVersion(ver, key, "0", body(id, "x"))).isFalse();
         assertThat(cache.putIfVersion(ver, key, "3", body(id, "x"))).isFalse();
+        assertThat(redis.hasKey(key)).isFalse();
+
+        // 토큰을 읽은 뒤 키가 사라진 경우(Redis 재시작)도 거부
+        String token = cache.getWithVersion(ver, key).orElseThrow().version();
+        redis.delete(ver);
+        assertThat(cache.putIfVersion(ver, key, token, body(id, "x"))).isFalse();
         assertThat(redis.hasKey(key)).isFalse();
     }
 

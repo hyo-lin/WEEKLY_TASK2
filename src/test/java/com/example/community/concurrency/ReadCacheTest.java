@@ -94,11 +94,12 @@ class ReadCacheTest extends ConcurrencyTestSupport {
         Long postId = newPost("수정 전");
         postService.getPost(viewer, postId);
         assertThat(redis.hasKey(bodyKey(postId))).isTrue();
+        String tokenBefore = redis.opsForValue().get("post:" + postId + ":ver");
 
         postService.updatePost(postId, author, updateReq("수정 후", "새 본문"));
 
         assertThat(redis.hasKey(bodyKey(postId))).isFalse();   // 커밋 후 삭제됨
-        assertThat(redis.opsForValue().get("post:" + postId + ":ver")).isEqualTo("1");   // 버전이 올라갔다
+        assertThat(redis.opsForValue().get("post:" + postId + ":ver")).isNotNull().isNotEqualTo(tokenBefore);   // 새 세대 토큰으로 바뀌었다
         assertThat(redis.getExpire("post:" + postId + ":ver")).isEqualTo(-1L);            // 버전 키는 TTL 이 없다
         PostResponse res = postService.getPost(viewer, postId);
         assertThat(res.getTitle()).isEqualTo("수정 후");
