@@ -2,7 +2,7 @@ replicaCount: 2
 
 image:
   repository: 028210901650.dkr.ecr.ap-northeast-2.amazonaws.com/be-running/ecr
-  tag: 6d4c8c66e6d119981778a91283912de5a24bfc8f
+  tag: e1c811a3d63555d930b0a870a1d7b8395435f655
   imagePullSecretName: ecr-secret
 
 resources:
