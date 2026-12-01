@@ -25,14 +25,22 @@ public abstract class IntegrationTestBase {
     protected static final GenericContainer<?> REDIS = new GenericContainer<>("redis:7")
             .withExposedPorts(6379);
 
+    /** 앱 ↔ MySQL 사이에 프록시(Toxiproxy)를 끼우는 측정용 서브클래스가 컨텍스트 생성 전에 "host:port" 로 지정한다. 기본은 MySQL 직결. */
+    protected static volatile String mysqlEndpointOverride;
+
     static {
         MYSQL.start();
         REDIS.start();
     }
 
+    private static String mysqlEndpoint() {
+        String override = mysqlEndpointOverride;
+        return override != null ? override : MYSQL.getHost() + ":" + MYSQL.getMappedPort(3306);
+    }
+
     @DynamicPropertySource
     static void containerProps(DynamicPropertyRegistry r) {
-        r.add("spring.datasource.url", () -> "jdbc:mysql://" + MYSQL.getHost() + ":" + MYSQL.getMappedPort(3306)
+        r.add("spring.datasource.url", () -> "jdbc:mysql://" + mysqlEndpoint()
                 + "/community?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC&rewriteBatchedStatements=true");
         r.add("spring.datasource.username", () -> "root");
         r.add("spring.datasource.password", () -> "test");

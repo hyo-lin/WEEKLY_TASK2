@@ -23,7 +23,9 @@ spec:
           image: redis:7-alpine
           ports:
             - containerPort: 6379
-          command: ["redis-server", "--appendonly", "yes"]
+          # maxmemory 200mb: 컨테이너 limit(256Mi)보다 낮게 둬 AOF 재작성·복제 버퍼 여유를 남긴다.
+          # volatile-lru: TTL 이 있는 키(읽기 캐시 post:*, user:*)만 축출 대상이다. TTL 이 없는 조회수 버퍼(view:buffer)는 축출되지 않는다.
+          command: ["redis-server", "--appendonly", "yes", "--maxmemory", "200mb", "--maxmemory-policy", "volatile-lru"]
           resources:
             requests:
               cpu: "100m"

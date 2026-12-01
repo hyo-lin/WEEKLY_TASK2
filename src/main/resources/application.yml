@@ -55,3 +55,8 @@ management:
   metrics:
     tags:
       application: mondcommunity
+
+# 읽기 캐시 (Redis Cache-Aside). 끄면 캐시를 읽고 쓰고 지우지 않고 기존 DB 경로만 탄다. TTL(10분 + 0~60초 지터)은 캐시 키에만 적용된다.
+app:
+  cache:
+    enabled: ${APP_CACHE_ENABLED:true}

@@ -1,6 +1,8 @@
 package com.example.community.post.dto.response;
 
+import com.example.community.post.cache.PostBody;
 import com.example.community.post.model.Post;
+import com.example.community.user.cache.UserSummary;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import lombok.AllArgsConstructor;
 import lombok.Getter;
@@ -61,6 +63,43 @@ public class PostResponse {
                 profileImageUrl,
                 imageUrls,
                 post.getCreatedAt()
+        );
+    }
+
+    // 목록(캐시 경로) - 닉네임·프로필 이미지는 작성자 요약 캐시에서 온다. post.getUser() 는 id 만 읽는다.
+    public static PostResponse from(Post post, UserSummary author, int viewCount) {
+        return new PostResponse(
+                post.getId(),
+                post.getTitle(),
+                post.getContent(),
+                post.getUser().getId(),
+                author.nickname(),
+                false,
+                post.getLikeCount(),
+                viewCount,
+                post.getCommentCount(),
+                author.profileImageUrl(),
+                List.of(),
+                post.getCreatedAt()
+        );
+    }
+
+    // 상세(캐시 경로) - 본문 캐시 + 작성자 요약 + 카운터를 합친다
+    public static PostResponse from(PostBody body, UserSummary author, boolean isLiked,
+                                    int likeCount, int viewCount, int commentCount) {
+        return new PostResponse(
+                body.postId(),
+                body.title(),
+                body.content(),
+                body.userId(),
+                author.nickname(),
+                isLiked,
+                likeCount,
+                viewCount,
+                commentCount,
+                author.profileImageUrl(),
+                body.imageUrls(),
+                body.createdAt()
         );
     }
 
