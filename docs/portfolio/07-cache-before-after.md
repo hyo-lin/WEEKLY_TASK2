@@ -295,9 +295,9 @@ MySQL general_log 로 상세 조회 1건이 서버에 보낸 문장을 그대로
 
 | 항목 | 내용 |
 |---|---|
-| 버전 키 | `post:{id}:ver` (**세대 토큰**, UUID 문자열. Java 에서 만들어 ARGV 로 넘긴다). **TTL 없음** → `volatile-lru` 축출 대상이 아니다. 없으면 독자가 처음 읽을 때 만든다 |
-| 작성자(변경 경로) | 커밋 후 `bump_version.lua`: `SET post:{id}:ver <새 토큰>` + `DEL post:{id}:body` 를 **한 스크립트로 원자 실행** |
-| 독자(miss) | ① DB 를 읽기 전에 `read_or_init.lua` 로 토큰·본문을 한 번에 읽는다(버전 키가 없으면 새 토큰을 만들어 둔다. 키가 없었다면 남은 본문은 믿지 않고 miss) → ② miss 면 DB 에서 본문 조회 → ③ `cas_set.lua`: **버전 키가 있고** 그 값이 ① 의 토큰과 같을 때만 `SET post:{id}:body EX <ttl+jitter>`, 키가 없거나 다르면 저장하지 않고 0 |
+| 버전 키 | `post:{id}:ver` (**세대 토큰**, UUID 문자열. Java 에서 만들어 ARGV 로 넘긴다). TTL 은 `app.cache.version-ttl`(기본 1시간, 본문 최대 TTL 보다 커야 하며 9-9). 없으면 독자가 처음 읽을 때 만든다 |
+| 작성자(변경 경로) | 커밋 후 `bump_version.lua`: `SET post:{id}:ver <새 토큰> EX <version-ttl>` + `DEL post:{id}:body` 를 **한 스크립트로 원자 실행** |
+| 독자(miss) | ① DB 를 읽기 전에 `read_or_init.lua` 로 토큰·본문을 한 번에 읽는다(버전 키가 없으면 새 토큰을 만들어 둔다. 키가 없었다면 남은 본문은 믿지 않고 miss) → ② miss 면 DB 에서 본문 조회 → ③ `cas_set.lua`: **버전 키가 있고** 그 값이 ① 의 토큰과 같을 때만 `SET post:{id}:body EX <ttl+jitter>` 하고 버전 키 TTL 을 version-ttl 로 연장, 키가 없거나 다르면 저장하지 않고 0 |
 | 스크립트 | `resources/redis/cas_set.lua`, `bump_version.lua`, `read_or_init.lua` → `DefaultRedisScript` 빈. `RedisTemplate.execute` 가 **EVALSHA** 로 실행하고 NOSCRIPT 이면 EVAL 로 한 번 올린다 (실측: 호출 시 `evalsha` 1회) |
 | 재사용 | `RedisCache.getWithVersion / putIfVersion / invalidate` 는 버전 키와 값 키를 인자로 받는다. 다른 캐시(예: 작성자 요약)에도 같은 방식으로 적용할 수 있다 |
 | Redis 장애 | 버전·본문 읽기 실패(① 빈 결과) → 캐시를 건너뛰고 DB 결과만 응답(저장 안 함). CAS(Lua)·무효화 실패 → 로그만 남기고 DB 결과를 그대로 반환, 값은 TTL 에 만료. `app.cache.enabled=false` 면 읽기·쓰기·버전 키 모두 건드리지 않는다 |
@@ -335,7 +335,7 @@ MySQL general_log 로 상세 조회 1건이 서버에 보낸 문장을 그대로
 
 - **무효화(토큰 교체) 자체가 실패하면**(수정 커밋 직후 Redis 장애 등) 토큰이 바뀌지 않아 옛 본문이 **TTL(최대 약 11분)까지** 남을 수 있다. 이 경우 마지막 안전장치는 TTL 이다.
 - 커밋과 무효화(afterCommit) 사이의 짧은 틈에는 hit 가 옛 본문을 줄 수 있다 (무효화 전 hit 는 원래 불가피).
-- **버전 키는 TTL 이 없어** 수정된 글의 개수만큼 쌓인다 (키 하나 수십~백 바이트 수준). 수정된 글이 수백만 건이 되면 메모리를 점유하고 `volatile-lru` 로도 지워지지 않는다. 그때는 버전 키에 "본문 TTL 보다 충분히 긴" TTL(예: 24시간)을 주는 것을 검토한다. 독자의 ①~③ 이 TTL 보다 길게 걸리지 않는 한 안전하다.
+- 버전 키에는 TTL(version-ttl)이 있어 쌓이지 않는다. 독자의 ①~③ 이 version-ttl 보다 길게 걸리지 않는 한 안전하다 (9-9).
 - Redis 가 재시작하며 데이터를 잃는 경우(Pod 재생성, PVC 없음)의 세대 재사용 문제는 9-8 에서 다룬다. 요약: 토큰은 다시 만들어도 이전 세대와 같을 수 없고, 키가 없으면 CAS 가 거부한다.
 - Redis Cluster 로 옮기면 두 키가 같은 슬롯이어야 Lua 가 동작한다. 지금은 단일 인스턴스이고, 필요하면 키를 `post:{id}:ver`/`post:{id}:body` 처럼 해시 태그로 바꿔야 한다.
 - **작성자 요약은 이번 범위가 아니다.** 같은 경쟁이 이론상 남아 있고 TTL 이 안전장치다 (위 10절).
@@ -352,7 +352,7 @@ MySQL general_log 로 상세 조회 1건이 서버에 보낸 문장을 그대로
 | `CacheFillConcurrencyTest` (1) | 수정 1건 + 상세 조회 16 스레드 동시(+캐시를 계속 지우는 스레드로 miss 유도), 60회 반복 후 최종 캐시 값이 새 본문 | 통과 |
 | 기존 `ReadCacheTest`, `ReadCacheRedisDownTest`, `ReadCacheDisabledTest`, `ListReadEquivalence*Test` | 버전 키 검사 추가, 캐시 off 시 버전 키·본문 키 없음 | 통과 |
 
-전체 66건 통과, 실패 0 (skip 8건은 기존 `@Disabled`).
+전체 66건 통과, 실패 0 (skip 8건은 기존 `@Disabled`). 이후 9-9 에서 74건.
 
 **CAS 를 무력화했을 때(Lua 의 버전 비교를 제거) 테스트가 실제로 실패하는지 확인했다:** `CacheFillCasRaceTest.staleFillIsRejectedAndNextReadReturnsNewBody`, `PostBodyCasTest` 2건이 실패했다. (상태 유실 보완 뒤에는 "키 없음 거부"만 빼는 변형으로 9-8 의 테스트를 확인했다.) 반면 `CacheFillConcurrencyTest` 는 같은 변형에서도 통과했다 — 이 경쟁은 읽기와 저장 사이의 매우 짧은 틈에서만 일어나 동시 실행으로는 거의 잡히지 않는다. 따라서 **결정적 증거는 spy 기반 재현 테스트**이고, 동시성 테스트는 최종 정합성을 보는 스모크 테스트다.
 
@@ -424,7 +424,7 @@ MySQL general_log 로 상세 조회 1건이 서버에 보낸 문장을 그대로
 | 독자 읽기 | `MGET`(ver, body) | `read_or_init.lua` 한 번: 키가 있으면 그 토큰과 본문, 없으면 ARGV 의 새 토큰을 만들어 두고 그 토큰을 반환(원자라 동시에 온 독자 둘은 같은 토큰을 받는다). Redis 왕복 1회, 트랜잭션 첫 SQL 보다 먼저 실행하는 것도 그대로 |
 | CAS `cas_set.lua` | 키 없음 = "0" 으로 비교 | **키가 없으면 무조건 거부**, 있으면 토큰이 같을 때만 저장 |
 
-**이렇게 바꾼 이유.** 토큰은 한 번 쓰인 값이 다시 만들어지지 않으므로, 상태가 사라진 뒤에는 어떤 독자의 토큰도 새로 만든 토큰과 같을 수 없다. 거기에 키 없음을 거부로 두면, 독자가 토큰을 받은 뒤 키가 사라진 경우(위 4단계)에도 저장이 막힌다. 독자는 읽을 때 항상 토큰을 만들어 두므로 정상 흐름에서는 키가 있다. 버전 키가 없었다면 남아 있는 본문도 믿지 않고 miss 로 처리한다(어느 세대의 값인지 알 수 없다). 버전 키는 계속 TTL 이 없고, Redis 장애 시 폴백과 `app.cache.enabled=false` 동작은 그대로다.
+**이렇게 바꾼 이유.** 토큰은 한 번 쓰인 값이 다시 만들어지지 않으므로, 상태가 사라진 뒤에는 어떤 독자의 토큰도 새로 만든 토큰과 같을 수 없다. 거기에 키 없음을 거부로 두면, 독자가 토큰을 받은 뒤 키가 사라진 경우(위 4단계)에도 저장이 막힌다. 독자는 읽을 때 항상 토큰을 만들어 두므로 정상 흐름에서는 키가 있다. 버전 키가 없었다면 남아 있는 본문도 믿지 않고 miss 로 처리한다(어느 세대의 값인지 알 수 없다). 버전 키의 TTL 은 9-9 에서 다룬다(처음에는 TTL 이 없었다). Redis 장애 시 폴백과 `app.cache.enabled=false` 동작은 그대로다.
 
 **테스트 결과** (`CacheFillCasRaceTest`, `PostBodyCasTest`, 전체 66건 통과 / 실패 0):
 
@@ -442,6 +442,38 @@ MySQL general_log 로 상세 조회 1건이 서버에 보낸 문장을 그대로
 **남은 한계.**
 - 상태가 유실된 직후 **첫 채움 1회는 거부될 수 있다**(독자가 읽은 뒤 저장 전에 유실이 끼면). 그 요청은 DB 값으로 정상 응답하고 다음 조회에서 다시 채우므로 정확성에는 영향이 없다.
 - 성능 영향은 없다: 왕복 수가 그대로이고(miss 6 / hit 4), 정상 흐름의 저장은 그대로 성공한다.
+
+### 9-9. 버전 키 정리 (CodeRabbit 추가 지적)
+
+**문제.** 버전 키가 TTL 없이 만들어졌고, 게시글 존재를 확인하기 전(① 단계)에 만들어졌다. 그래서 **없는 ID 로 상세 조회를 반복하면 요청마다 `post:{id}:ver` 가 하나씩 영구히 남는다.** TTL 이 없는 키는 `volatile-lru` 의 축출 대상이 아니므로, 쌓이면 `maxmemory` 에 닿아 **Redis 쓰기가 실패한다.** 같은 인스턴스의 조회수 버퍼(`view:buffer`) 쓰기도 포함된다.
+
+**토큰 방식이라 TTL·삭제가 안전해진 이유.** 숫자 버전에서는 키가 만료·삭제되면 0 부터 다시 세어 이전 세대 값이 되돌아왔다. 토큰은 한 번 쓰인 값이 다시 만들어지지 않으므로, 버전 키가 사라져도 옛 세대의 독자는 새로 만든 토큰과 같을 수 없고, 키가 없을 때 CAS 는 거부한다(9-8). 따라서 버전 키를 TTL 로 만료시키거나 지워도 정확성이 깨지지 않는다(최악은 그 순간 채움 1회가 거부되는 것).
+
+**바꾼 것.**
+
+| 항목 | 내용 |
+|---|---|
+| 버전 키 TTL | `app.cache.version-ttl`(기본 1시간). `read_or_init.lua`(새 토큰 생성)·`bump_version.lua`(`SET … EX`)가 TTL 을 주고, `cas_set.lua` 는 본문 저장 성공 시 버전 키 TTL 을 version-ttl 로 연장한다 |
+| 불변식 | **버전 키 TTL > 본문 TTL.** 본문이 살아 있는 동안 버전 키가 먼저 사라지지 않게 한다. 시작 시 `version-ttl > ttl + jitter(본문 최대 TTL)` 가 아니면 기동에 실패한다(`CacheProperties` 생성 시 검증). 저장 직후 버전 키 TTL ≥ 본문 TTL 도 테스트로 확인 |
+| 없는/삭제된 글 | 글이 없거나 삭제되어 `POST_NOT_FOUND` 로 나가는 경로에서, **이번 요청이 받은 토큰과 지금 버전 키가 같을 때만 지우는 compare-and-delete**(`delete_version_if.lua`)를 호출한다. 그 사이 다른 요청(수정 등)이 토큰을 바꿨다면 지우지 않는다. Redis 오류는 무시하고 원래 응답(404)을 그대로 낸다. 못 지워도 version-ttl 로 만료된다 |
+| 버전 키 없이 남은 본문 | `read_or_init.lua` 가 버전 키가 없으면 본문이 있어도 miss 로 돌려주고(현재 동작 유지), **같은 스크립트에서 그 본문을 DEL** 한다 |
+
+**테스트 결과** (전체 74건 통과 / 실패 0 / skip 8건은 기존 `@Disabled`):
+
+| 테스트 | 확인 내용 | 결과 |
+|---|---|---|
+| `CacheVersionKeyTest.unknownPostIdsLeaveNoVersionKeys` | 없는 ID 1000개 조회 후 남은 `post:*:ver` 키 0개(늘어난 것 없음) | 통과 |
+| `deletedPostLeavesNoVersionKey` | 삭제된 글 조회 후 버전 키·본문 키 없음 | 통과 |
+| `versionKeyHasTtlAfterCreateInvalidateAndStore` | 생성·무효화·CAS 저장 후 버전 키에 TTL, 저장 직후 버전 키 TTL ≥ 본문 TTL | 통과 |
+| `bodyWithoutVersionKeyIsTreatedAsMissAndRefilled` | 버전 키만 삭제하고 옛(수정 전) 본문을 남긴 상태에서 조회 → **새 본문 반환**, 새 토큰으로 다시 채워지고 다음 조회 hit | 통과 |
+| `PostBodyCasTest.deleteVersionIfSameKeepsTokenChangedByAnotherRequest` | 다른 토큰으로 바뀐 버전 키는 지우지 않고, 같은 토큰이면 지운다 | 통과 |
+| `PostBodyCasTest.bodyLeftWithoutVersionKeyIsNotReturnedAndIsCleaned` | 버전 키 없이 남은 본문은 miss 로 처리되고 같은 스크립트에서 정리된다 | 통과 |
+| `CacheVersionTtlStartupTest` | `version-ttl` ≤ 본문 최대 TTL(10분+60초) 이면 컨텍스트 기동 실패(같은 값도 실패), 661초는 성공. 기본값 1시간 | 통과 |
+| 기존 경쟁·상태 유실 테스트 전체 | `CacheFillCasRaceTest`(4), `PostBodyCasTest`, `ReadCache*` 등 | 통과 |
+| 변형 검증: 없는/삭제된 글 경로의 compare-and-delete 호출 제거 | `unknownPostIdsLeaveNoVersionKeys`, `deletedPostLeavesNoVersionKey` 가 **실패**. 되돌리면 통과 | 확인 |
+| `CacheQueryTraceTest` (`./gradlew benchmark`) | 정상 글의 SQL miss 12 / hit 8 그대로, Redis 클라이언트 호출 miss 6 / hit 4 그대로(서버 측은 Lua 안 `SET … EX`·`EXPIRE`·`DEL` 이 더해져 miss 12 / hit 6) | 확인 |
+
+**남은 한계.** 없는 글 조회는 compare-and-delete 호출이 요청마다 한 번 더 간다(404 경로에서만, 정상 글에는 영향 없음). 이 호출이 실패하면 키는 version-ttl(1시간) 동안 남을 수 있다. 정상 글의 왕복 수와 SQL 수는 그대로다.
 
 ## 10. 남은 한계와 후속 후보
 

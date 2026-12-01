@@ -33,9 +33,11 @@ public class RedisCache<T> {
     private final RedisScript<Long> casSetScript;
     private final RedisScript<Long> bumpVersionScript;
     private final RedisScript<List> readOrInitScript;
+    private final RedisScript<Long> deleteVersionIfScript;
 
     public RedisCache(String name, RedisTemplate<String, T> template, CacheProperties props, MeterRegistry meters,
-                      RedisScript<Long> casSetScript, RedisScript<Long> bumpVersionScript, RedisScript<List> readOrInitScript) {
+                      RedisScript<Long> casSetScript, RedisScript<Long> bumpVersionScript, RedisScript<List> readOrInitScript,
+                      RedisScript<Long> deleteVersionIfScript) {
         this.name = name;
         this.template = template;
         this.props = props;
@@ -43,6 +45,7 @@ public class RedisCache<T> {
         this.casSetScript = casSetScript;
         this.bumpVersionScript = bumpVersionScript;
         this.readOrInitScript = readOrInitScript;
+        this.deleteVersionIfScript = deleteVersionIfScript;
     }
 
     /** 독자가 읽은 결과. version 은 이번 세대 토큰(버전 키가 없었다면 방금 만든 토큰), 값이 없으면 value 는 null(miss). */
@@ -62,7 +65,7 @@ public class RedisCache<T> {
             // 목록 원소(byte[])를 변환 없이 그대로 받고, 값은 아래에서 JSON 직렬화기로 읽는다
             RedisSerializer<List> bytesAsIs = (RedisSerializer) RedisSerializer.byteArray();
             List<Object> raw = (List<Object>) template.execute(readOrInitScript, StringRedisSerializer.UTF_8, bytesAsIs,
-                    List.of(versionKey, key), UUID.randomUUID().toString());
+                    List.of(versionKey, key), UUID.randomUUID().toString(), versionTtlSeconds());
             if (raw == null || raw.isEmpty() || !(raw.get(0) instanceof byte[] tokenBytes)) {
                 throw new IllegalStateException("read_or_init 응답 없음");
             }
@@ -99,7 +102,7 @@ public class RedisCache<T> {
             String json = new String(valueSerializer.serialize(value), StandardCharsets.UTF_8);
             long ttlSeconds = Math.max(1, ttlWithJitter().toSeconds());
             Long result = template.execute(casSetScript, StringRedisSerializer.UTF_8, null,
-                    List.of(versionKey, key), expectedVersion, json, String.valueOf(ttlSeconds));
+                    List.of(versionKey, key), expectedVersion, json, String.valueOf(ttlSeconds), versionTtlSeconds());
             boolean stored = result != null && result == 1L;
             if (!stored) {
                 count("cas_rejected", 1);   // 옛 값을 읽은 독자의 저장을 막았다
@@ -111,14 +114,31 @@ public class RedisCache<T> {
         }
     }
 
-    /** 새 토큰(UUID)으로 버전을 바꾸고 값을 지운다 (SET + DEL 을 Lua 한 스크립트로 원자 실행). 실패하면 로그만 — 값은 TTL 에 만료된다. */
+    /** 새 토큰(UUID, TTL=version-ttl)으로 버전을 바꾸고 값을 지운다 (SET + DEL 을 Lua 한 스크립트로 원자 실행). 실패하면 로그만 — 값은 TTL 에 만료된다. */
     public void invalidate(String versionKey, String key) {
         if (!enabled()) return;
         try {
-            template.execute(bumpVersionScript, StringRedisSerializer.UTF_8, null, List.of(versionKey, key), UUID.randomUUID().toString());
+            template.execute(bumpVersionScript, StringRedisSerializer.UTF_8, null, List.of(versionKey, key), UUID.randomUUID().toString(), versionTtlSeconds());
         } catch (Exception e) {
             log.warn("[cache:{}] 무효화(버전 증가+삭제) 실패, TTL 로 만료됨 key={} cause={}", name, key, e.toString());
         }
+    }
+
+    /**
+     * compare-and-delete: 버전 키가 지금도 이 요청이 받은 토큰일 때만 지운다. 없는/삭제된 글 조회가 자기 토큰을 치울 때 쓴다.
+     * 다른 요청이 토큰을 바꿨다면 지우지 않는다. Redis 오류는 무시한다(로그만) — 호출한 쪽의 원래 응답을 바꾸지 않는다. 키는 version-ttl 로 만료된다.
+     */
+    public void deleteVersionIfSame(String versionKey, String token) {
+        if (!enabled() || token == null) return;
+        try {
+            template.execute(deleteVersionIfScript, StringRedisSerializer.UTF_8, null, List.of(versionKey), token);
+        } catch (Exception e) {
+            log.warn("[cache:{}] 버전 키 정리 실패(version-ttl 로 만료됨) key={} cause={}", name, versionKey, e.toString());
+        }
+    }
+
+    private String versionTtlSeconds() {
+        return String.valueOf(Math.max(1, props.versionTtl().toSeconds()));
     }
 
     public boolean enabled() {

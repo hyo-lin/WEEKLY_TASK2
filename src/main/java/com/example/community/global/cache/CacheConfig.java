@@ -81,20 +81,26 @@ public class CacheConfig {
         return script;
     }
 
+    /** compare-and-delete: 토큰이 그대로일 때만 버전 키 삭제. */
+    @Bean
+    public DefaultRedisScript<Long> deleteVersionIfScript() {
+        return script("redis/delete_version_if.lua");
+    }
+
     @Bean
     public RedisCache<PostBody> postBodyCache(RedisTemplate<String, PostBody> postBodyRedisTemplate,
                                               CacheProperties props, MeterRegistry meters,
                                               DefaultRedisScript<Long> casSetScript, DefaultRedisScript<Long> bumpVersionScript,
-                                              DefaultRedisScript<List> readOrInitScript) {
-        return new RedisCache<>("post_body", postBodyRedisTemplate, props, meters, casSetScript, bumpVersionScript, readOrInitScript);
+                                              DefaultRedisScript<List> readOrInitScript, DefaultRedisScript<Long> deleteVersionIfScript) {
+        return new RedisCache<>("post_body", postBodyRedisTemplate, props, meters, casSetScript, bumpVersionScript, readOrInitScript, deleteVersionIfScript);
     }
 
     @Bean
     public RedisCache<UserSummary> userSummaryCache(RedisTemplate<String, UserSummary> userSummaryRedisTemplate,
                                                     CacheProperties props, MeterRegistry meters,
                                                     DefaultRedisScript<Long> casSetScript, DefaultRedisScript<Long> bumpVersionScript,
-                                              DefaultRedisScript<List> readOrInitScript) {
-        return new RedisCache<>("user_summary", userSummaryRedisTemplate, props, meters, casSetScript, bumpVersionScript, readOrInitScript);
+                                              DefaultRedisScript<List> readOrInitScript, DefaultRedisScript<Long> deleteVersionIfScript) {
+        return new RedisCache<>("user_summary", userSummaryRedisTemplate, props, meters, casSetScript, bumpVersionScript, readOrInitScript, deleteVersionIfScript);
     }
 
     private DefaultRedisScript<Long> script(String classpathLocation) {

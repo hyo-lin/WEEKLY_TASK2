@@ -146,7 +146,7 @@ class CacheFillCasRaceTest extends CachePostFixture {
         String token = redis.opsForValue().get(verKey(postId));
         assertThat(token).isNotNull();                           // 읽을 때 토큰이 만들어졌다
         assertThat(UUID.fromString(token)).isNotNull();          // UUID 형식
-        assertThat(redis.getExpire(verKey(postId))).isEqualTo(-1L);   // 버전 키는 TTL 이 없다
+        assertThat(redis.getExpire(verKey(postId))).isBetween(1L, 3600L);   // 버전 키 TTL = version-ttl
         assertThat(casRejected()).isEqualTo(rejectedBefore);
         Thread.sleep(1500);
         assertThat(redis.hasKey(bodyKey(postId))).isTrue();      // 지연 이중 삭제 같은 것이 없어 그대로 유지

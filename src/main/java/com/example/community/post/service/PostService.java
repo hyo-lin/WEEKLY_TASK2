@@ -173,11 +173,25 @@ public class PostService {
      *  이 메서드는 읽기 트랜잭션이고 MySQL 기본 격리 수준(REPEATABLE READ)은 트랜잭션의 "첫 SELECT" 시점에 스냅샷을 잡으므로,
      *  ①은 트랜잭션의 첫 DB 문장(요청자 조회)보다도 먼저 실행한다.
      *  Redis 오류면 ①이 빈 값을 돌려주어 캐시를 건너뛰고 DB 결과만 응답한다.
+     *  글이 없거나 삭제되어 404 가 되는 경우에는 ①이 만든 토큰을 compare-and-delete 로 치운다(버전 키가 없는 ID 로 쌓이지 않게).
      */
     private PostResponse getPostCached(Long userId, Long postId) {
         String versionKey = CacheKeys.postVersion(postId);
         Optional<RedisCache.Versioned<PostBody>> cached = postBodyCache.getWithVersion(versionKey, CacheKeys.postBody(postId));   // ① (DB 보다 먼저)
+        String token = cached.map(RedisCache.Versioned::version).orElse(null);
+        try {
+            return buildCachedResponse(userId, postId, cached, token);
+        } catch (GeneralException e) {
+            // 없는/삭제된 글: ① 이 만든 토큰이 남지 않게 치운다(없는 ID 로 키가 쌓이는 것을 막음). 토큰이 그대로일 때만 지우는 compare-and-delete 라
+            // 그 사이 다른 요청이 바꾼 토큰은 건드리지 않고, Redis 오류는 무시되어 원래 응답(404)이 그대로 나간다.
+            if (e.getStatusCode() == StatusCode.POST_NOT_FOUND) {
+                postBodyCache.deleteVersionIfSame(versionKey, token);
+            }
+            throw e;
+        }
+    }
 
+    private PostResponse buildCachedResponse(Long userId, Long postId, Optional<RedisCache.Versioned<PostBody>> cached, String token) {
         userRepository.findById(userId)
                 .orElseThrow(() -> new GeneralException(StatusCode.USER_NOT_FOUND));
         PostCounters counters = postRepository.findDetailCounters(postId)
@@ -185,7 +199,7 @@ public class PostService {
 
         PostBody body = cached.map(RedisCache.Versioned::value).orElse(null);
         if (body == null) {
-            body = loadAndCacheBody(postId, cached.map(RedisCache.Versioned::version).orElse(null));   // ② ③
+            body = loadAndCacheBody(postId, token);   // ② ③
         }
         UserSummary author = userSummaryService.get(body.userId());
 
