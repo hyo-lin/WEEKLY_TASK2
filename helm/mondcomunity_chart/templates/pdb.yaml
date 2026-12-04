@@ -1,0 +1,15 @@
+# 자발적 중단(drain 등)에서 백엔드가 한꺼번에 내려가지 않게 한다. 노드 전원 장애로 인한 taint 축출에는 관여하지 않는다.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}-backend-pdb
+  namespace: {{ .Release.Namespace | default "default" }}
+  labels:
+    app: mondcommunity
+    tier: backend
+spec:
+  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      app: mondcommunity
+      tier: backend

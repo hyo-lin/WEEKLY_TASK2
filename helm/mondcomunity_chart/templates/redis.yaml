@@ -18,6 +18,8 @@ spec:
         app: mondcommunity
         tier: redis
     spec:
+      tolerations:
+        {{- include "mondcomunity.nodeFailureTolerations" . | nindent 8 }}
       containers:
         - name: redis
           image: redis:7-alpine
