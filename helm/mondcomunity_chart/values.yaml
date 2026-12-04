@@ -14,7 +14,7 @@ podDisruptionBudget:
 
 image:
   repository: 028210901650.dkr.ecr.ap-northeast-2.amazonaws.com/be-running/ecr
-  tag: e1c811a3d63555d930b0a870a1d7b8395435f655
+  tag: a81f140ae235222e6f0246dced1efbd7741721fc
   imagePullSecretName: ecr-secret
 
 resources:
