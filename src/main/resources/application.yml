@@ -60,3 +60,12 @@ management:
 app:
   cache:
     enabled: ${APP_CACHE_ENABLED:true}
+  # Redis 장애 감지·복구 (#55). command/connect-timeout 은 조회수 버퍼 연결용이고, 캐시 연결은 app.cache.command-timeout(300ms)
+  redis:
+    command-timeout: 500ms
+    connect-timeout: 500ms
+    keep-alive-idle: 5s
+    keep-alive-interval: 1s
+    keep-alive-count: 3
+    tcp-user-timeout: 5s
+    reconnect-max-delay: 2s

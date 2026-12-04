@@ -70,6 +70,7 @@ public class PostService {
                 .distinct()
                 .collect(Collectors.toList());
         Map<Long, String> imageUrlMap = profileImageService.getImageUrlsByUserIds(userIds);
+        Map<Long, Integer> buffered = viewCountBuffer.getAll(results.stream().map(PostSearchProjection::getPostId).toList());
 
         List<PostResponse> posts = results.stream()
                 .map(p -> PostResponse.from(
@@ -79,7 +80,7 @@ public class PostService {
                         p.getNickname(),
                         false,   // isLiked - 검색에서 좋아요 여부까지 필요하면 postLikeRepository로 배치 조회 추가 필요
                         p.getLikeCount(),
-                        p.getViewCount() + viewCountBuffer.get(p.getPostId()),
+                        p.getViewCount() + buffered.getOrDefault(p.getPostId(), 0),
                         p.getCommentCount(),
                         imageUrlMap.get(p.getUserId()),
                         p.getCreatedAt()))
@@ -120,9 +121,10 @@ public class PostService {
         Slice<Post> slice = postRepository.findAllActiveWithoutUser(cursor, PageRequest.of(0, size));
         Map<Long, UserSummary> authors = userSummaryService.getAll(
                 slice.getContent().stream().map(post -> post.getUser().getId()).toList());
+        Map<Long, Integer> buffered = viewCountBuffer.getAll(slice.getContent().stream().map(Post::getId).toList());
         List<PostResponse> posts = slice.getContent().stream()
                 .map(post -> PostResponse.from(post, authors.get(post.getUser().getId()),
-                        post.getViewCount() + viewCountBuffer.get(post.getId())))
+                        post.getViewCount() + buffered.getOrDefault(post.getId(), 0)))
                 .collect(Collectors.toList());
         return new PostCursorResponse(posts, slice.hasNext());
     }
@@ -139,10 +141,11 @@ public class PostService {
                 .distinct()
                 .collect(Collectors.toList());
         Map<Long, String> imageUrlMap = profileImageService.getImageUrlsByUserIds(userIds);
+        Map<Long, Integer> buffered = viewCountBuffer.getAll(slice.getContent().stream().map(Post::getId).toList());
 
         List<PostResponse> posts = slice.getContent().stream()
                 .map(post -> PostResponse.from(post,
-                        post.getViewCount() + viewCountBuffer.get(post.getId()),
+                        post.getViewCount() + buffered.getOrDefault(post.getId(), 0),
                         List.of(),
                         imageUrlMap.get(post.getUser().getId()), false))   // 이미지 없는 사용자는 null
                 .collect(Collectors.toList());
