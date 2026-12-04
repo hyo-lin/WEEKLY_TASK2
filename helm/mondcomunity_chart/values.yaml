@@ -1,5 +1,17 @@
 replicaCount: 2
 
+# 노드가 not-ready / unreachable 이 된 뒤 Pod 를 축출하기까지의 시간(초). 쿠버네티스 기본값은 300 (#55)
+nodeFailure:
+  tolerationSeconds: 30
+
+# 백엔드 Pod 를 노드에 나눠 배치 (#55). ScheduleAnyway 인 이유는 docs/portfolio/09-node-failure-experiment.md 참고
+topologySpread:
+  maxSkew: 1
+  whenUnsatisfiable: ScheduleAnyway
+
+podDisruptionBudget:
+  minAvailable: 1
+
 image:
   repository: 028210901650.dkr.ecr.ap-northeast-2.amazonaws.com/be-running/ecr
   tag: e1c811a3d63555d930b0a870a1d7b8395435f655

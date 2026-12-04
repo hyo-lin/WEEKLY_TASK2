@@ -27,6 +27,18 @@ spec:
         tier: backend
     spec:
       terminationGracePeriodSeconds: 40 # K8s 레벨 종료 유예 시간 (Spring 30초 + 여유 10초)
+      tolerations:
+        {{- include "mondcomunity.nodeFailureTolerations" . | nindent 8 }}
+      topologySpreadConstraints:
+        - maxSkew: {{ .Values.topologySpread.maxSkew }}
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: {{ .Values.topologySpread.whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              app: mondcommunity
+              tier: backend
+          matchLabelKeys:
+            - pod-template-hash   # 롤링 업데이트 중에는 새 ReplicaSet 의 Pod 끼리만 분산을 계산한다
       imagePullSecrets:
         - name: {{ .Values.image.imagePullSecretName }}
       containers:

@@ -37,6 +37,11 @@ dependencies {
 
     implementation 'com.querydsl:querydsl-jpa:5.1.0:jakarta'
     implementation 'org.springframework.boot:spring-boot-starter-data-redis'
+    // Lettuce 의 TCP_USER_TIMEOUT 은 네이티브 epoll 전송에서만 적용된다 (Linux 전용, 다른 OS 에서는 NIO 로 동작)
+    // 시작 로그(RedisTransportProbe)에서 소켓의 TCP_USER_TIMEOUT 값을 읽기 위한 epoll 클래스
+    implementation 'io.netty:netty-transport-classes-epoll'
+    runtimeOnly 'io.netty:netty-transport-native-epoll::linux-x86_64'
+    runtimeOnly 'io.netty:netty-transport-native-epoll::linux-aarch_64'
     implementation 'org.springframework.boot:spring-boot-starter-actuator'
     implementation 'io.micrometer:micrometer-registry-prometheus'
     implementation 'org.springframework.boot:spring-boot-starter-flyway'
@@ -48,8 +53,9 @@ dependencies {
 }
 
 tasks.named('test') {
-    // 벤치마크(시드 1만 건 등)는 기본 테스트에서 제외. ./gradlew benchmark 로 따로 실행
-    useJUnitPlatform { excludeTags 'benchmark' }
+    // 벤치마크(시드 1만 건 등)와 장애 주입 테스트(컨테이너 중지·네트워크 분리, 수 분 소요)는 기본 테스트에서 제외.
+    // ./gradlew benchmark, ./gradlew faultTest 로 따로 실행
+    useJUnitPlatform { excludeTags 'benchmark', 'fault' }
 }
 
 tasks.register('benchmark', Test) {
@@ -58,6 +64,18 @@ tasks.register('benchmark', Test) {
     testClassesDirs = sourceSets.test.output.classesDirs
     classpath = sourceSets.test.runtimeClasspath
     useJUnitPlatform { includeTags 'benchmark' }
+}
+
+tasks.register('faultTest', Test) {
+    description = 'Redis 장애 주입 테스트 (Docker 필요)'
+    group = 'verification'
+    testClassesDirs = sourceSets.test.output.classesDirs
+    classpath = sourceSets.test.runtimeClasspath
+    useJUnitPlatform { includeTags 'fault' }
+    testLogging { showStandardStreams = false }
+    outputs.upToDateWhen { false }
+    // 컨테이너 안에서 실행하는 재연결 프로브(RedisReconnectTest)에 넘길 클래스패스
+    doFirst { systemProperty 'probe.classpath', classpath.asPath }
 }
 
 clean {
