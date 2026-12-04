@@ -2,6 +2,7 @@ package com.example.community.fault;
 
 import com.example.community.global.config.RedisClientSettings;
 import com.example.community.global.config.RedisConnectionProperties;
+import com.example.community.global.config.RedisTransportProbe;
 import io.lettuce.core.ClientOptions;
 import io.lettuce.core.SocketOptions;
 import io.lettuce.core.resource.ClientResources;
@@ -49,6 +50,7 @@ public final class RedisProbe {
         SocketAddressResolver resolver = MappingSocketAddressResolver.create(DnsResolvers.JVM_DEFAULT,
                 address -> HostAndPort.of(currentTarget(oldIp), address.getPort()));
         ClientResources legacy = ClientResources.builder().socketAddressResolver(resolver).build();
+        RedisTransportProbe transport = new RedisTransportProbe();
         LettuceConnectionFactory factory = switch (mode) {
             // 수정 전의 new LettuceConnectionFactory(host, port) 와 같은 기본값
             case "legacy-default" -> new LettuceConnectionFactory(server,
@@ -66,14 +68,17 @@ public final class RedisProbe {
                         .bindOrCreate("app.redis", RedisConnectionProperties.class);
                 yield new LettuceConnectionFactory(server, RedisClientSettings.clientConfiguration(
                         props.commandTimeout(), props.connectTimeout(), props,
-                        RedisClientSettings.clientResources(props).socketAddressResolver(resolver).build()));
+                        RedisClientSettings.clientResources(props).socketAddressResolver(resolver).nettyCustomizer(transport).build()));
             }
             default -> throw new IllegalArgumentException(mode);
         };
         factory.afterPropertiesSet();
         factory.start();
         StringRedisTemplate redis = new StringRedisTemplate(factory);
-        System.out.println("epoll=" + Class.forName("io.netty.channel.epoll.Epoll").getMethod("isAvailable").invoke(null));
+        if (mode.equals("improved")) {
+            redis.hasKey("who");   // 소켓을 만든 뒤에 읽는다
+            System.out.println("transport " + transport.describe());
+        }
 
         ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor();
         while (true) {

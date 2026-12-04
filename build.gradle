@@ -38,6 +38,8 @@ dependencies {
     implementation 'com.querydsl:querydsl-jpa:5.1.0:jakarta'
     implementation 'org.springframework.boot:spring-boot-starter-data-redis'
     // Lettuce 의 TCP_USER_TIMEOUT 은 네이티브 epoll 전송에서만 적용된다 (Linux 전용, 다른 OS 에서는 NIO 로 동작)
+    // 시작 로그(RedisTransportProbe)에서 소켓의 TCP_USER_TIMEOUT 값을 읽기 위한 epoll 클래스
+    implementation 'io.netty:netty-transport-classes-epoll'
     runtimeOnly 'io.netty:netty-transport-native-epoll::linux-x86_64'
     runtimeOnly 'io.netty:netty-transport-native-epoll::linux-aarch_64'
     implementation 'org.springframework.boot:spring-boot-starter-actuator'

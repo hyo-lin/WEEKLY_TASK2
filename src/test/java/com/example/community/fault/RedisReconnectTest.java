@@ -75,7 +75,7 @@ class RedisReconnectTest {
                 }
                 Thread.sleep(5_000);
                 logs.forEach((mode, lines) -> assertThat(lines).as(mode + " 정상 상태").anyMatch(l -> l.text.equals("OK old")));
-                assertThat(logs.get("improved")).anyMatch(l -> l.text.equals("epoll=true"));
+                assertThat(logs.get("improved")).anyMatch(l -> l.text.startsWith("transport epollAvailable=true tcpUserTimeout=APPLIED(5000ms)"));
 
                 if (failure == Failure.SILENT) {
                     DockerClientFactory.instance().client().disconnectFromNetworkCmd()

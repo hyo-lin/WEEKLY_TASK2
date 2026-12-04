@@ -130,6 +130,8 @@ worker-1 을 껐다 다시 켰을 때, 복귀 직후 약 1분간 목록·상세 
 - 타임아웃이 짧아져 스케줄러의 `drainAll` 도 500ms 를 넘기면 실패한다. 이름을 바꾼 뒤(`RENAMENX`) 읽기가 실패하면 `view:buffer:processing:*` 키가 남고 자동으로 반영되지 않는다.
 - Redis 응답을 기다리는 동안 상세 조회는 DB 커넥션을 잡고 있다(읽기 트랜잭션 안에서 호출).
 
+**시작 로그:** 애플리케이션이 뜰 때 `Redis transport: epollAvailable=… tcpUserTimeout=APPLIED(5000ms)|NOT_APPLIED|UNKNOWN …` 를 INFO 한 줄로 남긴다. 값은 설정이 아니라 Redis 소켓에서 읽은 것이다.
+
 **메트릭:** `app.viewcount.redis.errors{operation=get|get_all|increment}` (Prometheus: `app_viewcount_redis_errors_total`).
 
 ### 3.2 Helm: 분산, PDB, toleration
@@ -163,7 +165,7 @@ master 는 1대이고 측정 진입점(NodePort)이기도 해서 **master 장애
 | Redis 중지 | 상세 | 401, 20ms | 200, 21ms |
 | | 목록 10건 | 401, 13ms | 200, 11ms |
 
-HTTP 표의 수정 전 값은 1회 측정, 수정 후 값은 첫 실행 기준이다(마지막 실행: 상세 1,954·1,948ms, 목록 1,138ms, 중지 시 20·14ms). 수정 전에는 `app.viewcount.redis.errors` 메트릭이 없었고, 수정 후 일시정지에서 5건, 중지에서 3건이 기록됐다. 기본 테스트(`./gradlew test`)는 74건 중 실패 0, 건너뜀 8.
+HTTP 표의 수정 전 값은 1회 측정, 수정 후 값은 첫 실행 기준이다(마지막 실행: 상세 1,954·1,948ms, 목록 1,138ms, 중지 시 20·14ms). 수정 전에는 `app.viewcount.redis.errors` 메트릭이 없었고, 수정 후 일시정지에서 5건, 중지에서 3건이 기록됐다. 기본 테스트(`./gradlew test`)는 75건 중 실패 0, 건너뜀 8.
 
 ### 4.2 Redis 가 새 주소로 바뀐 뒤 복귀 (`RedisReconnectTest`)
 
@@ -180,7 +182,7 @@ HTTP 표의 수정 전 값은 1회 측정, 수정 후 값은 첫 실행 기준�
 
 - 운영은 ClusterIP + conntrack 을 거치지만 테스트는 IP 를 바꿔 직접 연결한다. 절대값이 아니라 설정 간 비교로 본다.
 - "수정 전" 설정은 수정 전 코드와 같은 `ClientOptions` 를 프로브에 재현한 것이다.
-- x86_64 의 epoll 라이브러리는 로컬에서 실행해 보지 못했다(aarch64 만 확인). 배포 후 5.3 의 로그 확인이 필요하다.
+- 재연결 측정은 aarch64 에서 했다. x86_64(운영)는 bootJar 를 로컬 `linux/amd64` alpine 컨테이너(에뮬레이션)에서 띄워 시작 로그 `epollAvailable=true tcpUserTimeout=APPLIED(5000ms) channel=EpollSocketChannel` 를 확인했다.
 - 정상 중지의 수정 전 값은 재연결 백오프의 어느 시점에 새 Redis 가 떴는지에 따라 크게 달라진다.
 
 ## 5. 적용 절차 (사용자가 실행)
@@ -246,7 +248,8 @@ kubectl -n argocd get application mondcommunity-backend
 kubectl get deploy,pdb
 kubectl get pod -o wide -l app=mondcommunity
 kubectl get pod -l app=mondcommunity -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.tolerations}{"\n"}{end}'
-kubectl logs -l tier=backend --tail=200 | grep -iE 'tcp user timeout|epoll|viewcount'   # TCP user timeout 적용 불가 경고가 없어야 한다
+kubectl logs -l tier=backend --tail=-1 --prefix | grep 'Redis transport:'
+# 기대: epollAvailable=true tcpUserTimeout=APPLIED(5000ms) channel=EpollSocketChannel redis=reachable
 ```
 
 원복: 병합 커밋을 `git revert -m 1 <병합 커밋>` 으로 되돌려 push 한다 (Argo CD 의 selfHeal 때문에 `kubectl` 로 되돌리면 다시 덮어쓴다).
