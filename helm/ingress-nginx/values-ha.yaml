@@ -1,0 +1,27 @@
+# ingress-nginx 컨트롤러 이중화 (#55). Helm 으로 설치한 경우에 쓰는 values 덮어쓰기.
+#   helm upgrade <릴리스> ingress-nginx/ingress-nginx -n <네임스페이스> --version <현재 차트 버전> --reuse-values -f helm/ingress-nginx/values-ha.yaml
+controller:
+  replicaCount: 2
+  minAvailable: 1            # PodDisruptionBudget
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - topologyKey: kubernetes.io/hostname
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: ingress-nginx
+              app.kubernetes.io/component: controller
+  tolerations:
+    - key: node.kubernetes.io/not-ready
+      operator: Exists
+      effect: NoExecute
+      tolerationSeconds: 30
+    - key: node.kubernetes.io/unreachable
+      operator: Exists
+      effect: NoExecute
+      tolerationSeconds: 30

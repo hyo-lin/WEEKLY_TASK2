@@ -1,0 +1,12 @@
+# 매니페스트 설치용. Helm 설치는 values-ha.yaml 의 controller.minAvailable 로 차트가 PDB 를 만들므로 이 파일을 적용하지 않는다.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ingress-nginx-controller-pdb
+  namespace: ingress-nginx
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ingress-nginx
+      app.kubernetes.io/component: controller
